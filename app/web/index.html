@@ -1,0 +1,431 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>lan-sync 控制台</title>
+<style>
+  :root{
+    --bg:#f5f7fa; --card:#fff; --line:#e6eaf0; --text:#1b2430; --muted:#6b7787;
+    --blue:#2563eb; --blue-soft:#eef3ff; --green:#16a34a; --green-soft:#e9f8ef;
+    --red:#dc2626; --red-soft:#fdecec; --amber:#d97706; --amber-soft:#fdf5e6;
+    --radius:14px;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);
+    font:14px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
+  a{color:var(--blue);text-decoration:none}
+  header{background:#fff;border-bottom:1px solid var(--line);padding:14px 22px;
+    display:flex;align-items:center;gap:14px;flex-wrap:wrap;position:sticky;top:0;z-index:10}
+  .logo{width:30px;height:30px;border-radius:9px;background:linear-gradient(135deg,#2563eb,#4f9bff);
+    display:grid;place-items:center;color:#fff;font-weight:700;font-size:15px}
+  .brand{font-weight:650;font-size:16px}
+  .pill{font-size:12px;padding:3px 9px;border-radius:99px;background:var(--blue-soft);color:var(--blue);font-weight:600}
+  .pill.gray{background:#f1f4f8;color:var(--muted)}
+  nav{display:flex;gap:6px;padding:10px 22px 0;flex-wrap:wrap}
+  nav button{border:0;background:transparent;color:var(--muted);font-size:14px;padding:8px 14px;
+    border-radius:9px 9px 0 0;cursor:pointer;font-weight:600}
+  nav button.on{background:#fff;color:var(--blue);box-shadow:0 -1px 0 var(--line) inset}
+  main{max-width:1080px;margin:0 auto;padding:18px 22px 60px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:18px 20px;margin-bottom:14px}
+  .card h3{margin:0 0 12px;font-size:15px;font-weight:650;display:flex;align-items:center;gap:8px}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px}
+  .kv{font-size:13px;color:var(--muted)}
+  .kv b{display:block;color:var(--text);font-size:15px;font-weight:600;margin-top:2px;word-break:break-all}
+  button.btn{border:1px solid var(--line);background:#fff;color:var(--text);padding:8px 14px;
+    border-radius:10px;cursor:pointer;font-size:13px;font-weight:600}
+  button.btn:hover{border-color:#cfd8e3}
+  button.primary{background:var(--blue);border-color:var(--blue);color:#fff}
+  button.primary:hover{background:#1d4ed8}
+  button.danger{color:var(--red);border-color:#f3c9c9}
+  button.ghost{background:transparent;border:0;color:var(--blue)}
+  button:disabled{opacity:.5;cursor:not-allowed}
+  input,select,textarea{width:100%;padding:9px 11px;border:1px solid var(--line);border-radius:10px;
+    font-size:13px;font-family:inherit;background:#fff;color:var(--text)}
+  input:focus,select:focus,textarea:focus{outline:2px solid var(--blue-soft);border-color:#b9cdfa}
+  label.field{display:block;margin-bottom:12px}
+  label.field span{display:block;font-size:12px;color:var(--muted);margin-bottom:5px;font-weight:600}
+  .row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+  .item{border:1px solid var(--line);border-radius:12px;padding:14px 16px;margin-bottom:10px;background:#fff}
+  .item .t{font-weight:650;display:flex;align-items:center;gap:8px}
+  .item .s{color:var(--muted);font-size:12.5px;margin-top:3px;word-break:break-all}
+  .dot{width:8px;height:8px;border-radius:50%;background:#c4ccd8;display:inline-block}
+  .dot.on{background:var(--green);box-shadow:0 0 0 3px var(--green-soft)}
+  .badge{font-size:11.5px;padding:2px 8px;border-radius:99px;font-weight:600}
+  .badge.ok{background:var(--green-soft);color:var(--green)}
+  .badge.err{background:var(--red-soft);color:var(--red)}
+  .badge.run{background:var(--amber-soft);color:var(--amber)}
+  .badge.off{background:#f1f4f8;color:var(--muted)}
+  pre.log{background:#0f1724;color:#d7e2f1;padding:14px;border-radius:12px;max-height:420px;
+    overflow:auto;font:12px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap;word-break:break-all}
+  .mono{font:12px ui-monospace,Menlo,monospace;background:#f6f8fb;border:1px solid var(--line);
+    border-radius:8px;padding:8px 10px;word-break:break-all;color:#33445c}
+  .hint{font-size:12.5px;color:var(--muted);margin-top:8px}
+  .empty{color:var(--muted);font-size:13px;padding:16px 0;text-align:center}
+  .mask{position:fixed;inset:0;background:rgba(15,23,36,.45);display:none;place-items:center;z-index:50;padding:20px}
+  .mask.on{display:grid}
+  .modal{background:#fff;border-radius:16px;padding:22px;width:min(520px,100%);max-height:90vh;overflow:auto}
+  .modal h3{margin:0 0 16px;font-size:16px}
+  .toast{position:fixed;left:50%;bottom:28px;transform:translateX(-50%);background:#1b2430;color:#fff;
+    padding:10px 18px;border-radius:10px;font-size:13px;opacity:0;transition:.25s;pointer-events:none;z-index:99}
+  .toast.on{opacity:1}
+  .switch{display:flex;align-items:center;gap:9px;font-size:13px}
+  .switch input{width:auto}
+</style>
+</head>
+<body>
+<header>
+  <div class="logo">LS</div>
+  <div class="brand">lan-sync 控制台</div>
+  <span class="pill" id="hdrNode">加载中…</span>
+  <span class="pill gray" id="hdrIp">—</span>
+</header>
+<nav>
+  <button data-tab="overview" class="on">概览</button>
+  <button data-tab="tasks">同步任务</button>
+  <button data-tab="pair">设备配对</button>
+  <button data-tab="logs">日志</button>
+  <button data-tab="settings">设置</button>
+</nav>
+<main>
+  <!-- 概览 -->
+  <section id="tab-overview">
+    <div class="card">
+      <h3>本机</h3>
+      <div class="grid">
+        <div class="kv">设备名<b id="ovName">—</b></div>
+        <div class="kv">局域网地址<b id="ovIp">—</b></div>
+        <div class="kv">配对码（给对方输入）<b id="ovCode">—</b></div>
+        <div class="kv">接收端<b id="ovRecv">—</b></div>
+      </div>
+      <div class="hint">另一台设备在「设备配对」里填这台机器的 IP 和配对码，就能把数据推进来。</div>
+    </div>
+    <div class="card">
+      <h3>已配对设备 <span class="pill gray" id="peerCount">0</span></h3>
+      <div id="peerList"></div>
+    </div>
+    <div class="card">
+      <h3>同步概况</h3>
+      <div class="grid">
+        <div class="kv">任务数<b id="ovTaskCount">0</b></div>
+        <div class="kv">上次同步<b id="ovLast">—</b></div>
+        <div class="kv">上次传输<b id="ovSize">—</b></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 任务 -->
+  <section id="tab-tasks" hidden>
+    <div class="card">
+      <h3 style="justify-content:space-between">
+        <span>同步任务</span>
+        <button class="btn primary" onclick="openTask()">+ 新建任务</button>
+      </h3>
+      <div id="taskList"></div>
+    </div>
+  </section>
+
+  <!-- 配对 -->
+  <section id="tab-pair" hidden>
+    <div class="card">
+      <h3>自动发现同局域网设备</h3>
+      <div class="row">
+        <button class="btn primary" id="btnScan" onclick="scan()">扫描局域网</button>
+        <span class="hint" style="margin:0">会扫描本机所在网段的 8080 端口</span>
+      </div>
+      <div id="scanResult" style="margin-top:14px"></div>
+    </div>
+    <div class="card">
+      <h3>手动配对</h3>
+      <div class="row" style="align-items:flex-end">
+        <label class="field" style="flex:2;margin:0"><span>对方 IP</span><input id="pairIp" placeholder="192.168.1.23"></label>
+        <label class="field" style="flex:1;margin:0"><span>控制台端口</span><input id="pairPort" value="8080"></label>
+        <label class="field" style="flex:1;margin:0"><span>配对码</span><input id="pairCode" placeholder="6 位数字"></label>
+        <button class="btn primary" style="margin-bottom:12px" onclick="pairManual()">配对</button>
+      </div>
+      <div class="hint">配对码在对方机器的「概览」页。配对成功后，本机就能把数据推给对方。</div>
+    </div>
+    <div class="card">
+      <h3>已配对的设备</h3>
+      <div id="peerList2"></div>
+    </div>
+  </section>
+
+  <!-- 日志 -->
+  <section id="tab-logs" hidden>
+    <div class="card">
+      <h3 style="justify-content:space-between">
+        <span>运行日志</span>
+        <span class="row">
+          <select id="logTask" style="width:auto" onchange="loadLogs()"></select>
+          <button class="btn" onclick="loadLogs()">刷新</button>
+        </span>
+      </h3>
+      <pre class="log" id="logBox">加载中…</pre>
+    </div>
+  </section>
+
+  <!-- 设置 -->
+  <section id="tab-settings" hidden>
+    <div class="card">
+      <h3>基本设置</h3>
+      <label class="field"><span>设备名（对方会看到这个名字）</span><input id="setName"></label>
+      <div class="switch" style="margin-bottom:14px">
+        <input type="checkbox" id="setRecv"><label for="setRecv">允许其他设备把数据推送到本机</label>
+      </div>
+      <div class="row">
+        <button class="btn primary" onclick="saveSettings()">保存</button>
+        <button class="btn" onclick="regenCode()">重新生成配对码</button>
+      </div>
+    </div>
+    <div class="card">
+      <h3>本机公钥</h3>
+      <div class="mono" id="setPub">—</div>
+      <div class="row" style="margin-top:10px">
+        <button class="btn" onclick="copyPub()">复制</button>
+        <button class="btn danger" onclick="regenKeys()">重新生成密钥对</button>
+      </div>
+      <div class="hint">重新生成后，已配对的设备需要重新配对一次。</div>
+    </div>
+    <div class="card">
+      <h3>关于</h3>
+      <div class="kv">版本<b id="setVer">—</b></div>
+      <div class="hint">数据目录 /data，配置文件与日志在 compose 的 ./config 目录下。</div>
+    </div>
+  </section>
+</main>
+
+<div class="mask" id="mask">
+  <div class="modal">
+    <h3 id="mTitle">新建同步任务</h3>
+    <label class="field"><span>任务名</span><input id="fName" placeholder="例如：照片备份"></label>
+    <label class="field"><span>本机目录（容器内路径，默认挂载点 /data）</span><input id="fSrc" placeholder="/data/photos"></label>
+    <label class="field"><span>目标设备</span><select id="fPeer"></select></label>
+    <label class="field"><span>对方目录（留空则与源目录相同）</span><input id="fDst" placeholder="/data/photos"></label>
+    <label class="field"><span>检查间隔（秒）</span><input id="fInt" value="300"></label>
+    <label class="field"><span>排除规则（空格分隔）</span><input id="fExc" placeholder=".DS_Store @eaDir ._*"></label>
+    <label class="field"><span>限速 KB/s（留空不限）</span><input id="fBw" placeholder=""></label>
+    <div class="switch" style="margin-bottom:10px"><input type="checkbox" id="fDel"><label for="fDel">目标端严格镜像（源端删除的文件，对方也删）</label></div>
+    <div class="switch" style="margin-bottom:18px"><input type="checkbox" id="fOn" checked><label for="fOn">启用</label></div>
+    <div class="row" style="justify-content:flex-end">
+      <button class="btn" onclick="closeModal()">取消</button>
+      <button class="btn primary" onclick="saveTask()">保存</button>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+let S = null, editing = null, timer = null;
+
+const $ = id => document.getElementById(id);
+function toast(msg){
+  const t = $('toast'); t.textContent = msg; t.classList.add('on');
+  clearTimeout(t._h); t._h = setTimeout(()=>t.classList.remove('on'), 2200);
+}
+async function api(path, data){
+  const r = await fetch(path, data ? {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(data)} : {});
+  return r.json();
+}
+function fmtTime(ts){ if(!ts) return '—'; const d = new Date(ts*1000);
+  const p = n => String(n).padStart(2,'0');
+  return `${p(d.getMonth()+1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`; }
+function esc(s){ return String(s??'').replace(/[&<>"]/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+
+/* ---------- 登录/刷新 ---------- */
+async function refresh(){
+  S = await api('/api/state');
+  $('hdrNode').textContent = S.node_name;
+  $('hdrIp').textContent = S.ip;
+  $('ovName').textContent = S.node_name;
+  $('ovIp').textContent = S.ip + ':' + S.web_port;
+  $('ovCode').textContent = S.pair_code;
+  $('ovRecv').textContent = S.allow_receive ? '已开启（端口 ' + S.ssh_port + '）' : '已关闭';
+  $('setVer').textContent = 'v' + S.version;
+  $('setPub').textContent = S.pubkey || '—';
+  if (document.activeElement !== $('setName')) $('setName').value = S.node_name;
+  $('setRecv').checked = !!S.allow_receive;
+
+  const peers = S.peers || [];
+  $('peerCount').textContent = peers.length;
+  const peerHtml = peers.length ? peers.map(p=>`
+    <div class="item">
+      <div class="t"><span class="dot ${p.online?'on':''}"></span>${esc(p.name)}
+        <span class="badge ${p.online?'ok':'off'}">${p.online?'在线':'离线'}</span></div>
+      <div class="s">${esc(p.host)} · ssh ${p.port}</div>
+    </div>`).join('') : '<div class="empty">还没有配对任何设备</div>';
+  $('peerList').innerHTML = peerHtml;
+  $('peerList2').innerHTML = peers.length ? peers.map(p=>`
+    <div class="item">
+      <div class="t"><span class="dot ${p.online?'on':''}"></span>${esc(p.name)}
+        <span class="badge ${p.online?'ok':'off'}">${p.online?'在线':'离线'}</span>
+        <button class="btn ghost" style="margin-left:auto;color:var(--red)" onclick="delPeer('${p.id}')">解除</button></div>
+      <div class="s">${esc(p.host)} · ssh ${p.port}</div>
+    </div>`).join('') : '<div class="empty">还没有配对任何设备</div>';
+
+  const tasks = S.tasks || [];
+  $('ovTaskCount').textContent = tasks.length;
+  const lastT = tasks.filter(t=>t.last_run).sort((a,b)=>b.last_run-a.last_run)[0];
+  $('ovLast').textContent = lastT ? fmtTime(lastT.last_run) : '—';
+  $('ovSize').textContent = lastT ? `${lastT.last_files||0} 个文件 / ${lastT.last_size||'0'}` : '—';
+
+  $('taskList').innerHTML = tasks.length ? tasks.map(t=>{
+    const st = (S.status||{})[t.id] || {};
+    const peer = peers.find(p=>p.id===t.peer_id);
+    let badge = '<span class="badge off">未启用</span>';
+    if (t.enabled){
+      if (st.running || st.state==='running') badge = '<span class="badge run">同步中…</span>';
+      else if (t.last_result==='ok') badge = '<span class="badge ok">成功</span>';
+      else if (t.last_result==='error') badge = '<span class="badge err">失败</span>';
+      else badge = '<span class="badge off">等待首轮</span>';
+    }
+    return `<div class="item">
+      <div class="t">${esc(t.name)} ${badge}
+        <span style="margin-left:auto" class="row">
+          <button class="btn" onclick="runTask('${t.id}')">立即同步</button>
+          <button class="btn" onclick="openTask('${t.id}')">编辑</button>
+          <button class="btn danger" onclick="delTask('${t.id}')">删除</button>
+        </span></div>
+      <div class="s">${esc(t.src)} → ${esc(peer?peer.name:'已失效的设备')}${peer?':'+esc(t.dst||t.src):''} · 每 ${t.interval}s · ${t.delete?'镜像模式':'只增不删'}</div>
+      <div class="s">上次：${fmtTime(t.last_run)} · ${t.last_files||0} 个文件 / ${t.last_size||'0'}${t.last_code && t.last_code!==0 && t.last_code!==24 ? ' · 退出码 '+t.last_code : ''}</div>
+    </div>`;
+  }).join('') : '<div class="empty">还没有任务，点右上角新建一个</div>';
+
+  const sel = $('logTask');
+  const want = ['system', ...tasks.map(t=>t.id)];
+  if (sel.dataset.sig !== want.join(',')){
+    sel.dataset.sig = want.join(',');
+    sel.innerHTML = want.map(id=>{
+      if (id==='system') return '<option value="system">系统</option>';
+      const t = tasks.find(x=>x.id===id);
+      return `<option value="${id}">${esc(t?t.name:id)}</option>`;
+    }).join('');
+  }
+}
+
+/* ---------- 任务 ---------- */
+function openTask(id){
+  editing = id || null;
+  const tl = S.tasks || [], peers = S.peers || [];
+  $('mTitle').textContent = id ? '编辑任务' : '新建同步任务';
+  $('fPeer').innerHTML = peers.map(p=>`<option value="${p.id}">${esc(p.name)}（${esc(p.host)}）</option>`).join('')
+    || '<option value="">请先在「设备配对」里配一台设备</option>';
+  const t = id ? tl.find(x=>x.id===id) : null;
+  $('fName').value = t?t.name:'';
+  $('fSrc').value = t?t.src:'/data';
+  $('fDst').value = t?t.dst:'';
+  $('fInt').value = t?t.interval:300;
+  $('fExc').value = t?t.excludes:'.DS_Store @eaDir ._*';
+  $('fBw').value = t?(t.bwlimit||''):'';
+  $('fDel').checked = !!(t&&t.delete);
+  $('fOn').checked = t ? !!t.enabled : true;
+  if (t) $('fPeer').value = t.peer_id;
+  $('mask').classList.add('on');
+}
+function closeModal(){ $('mask').classList.remove('on'); }
+async function saveTask(){
+  const task = {
+    id: editing, name: $('fName').value.trim(), src: $('fSrc').value.trim(),
+    dst: $('fDst').value.trim(), peer_id: $('fPeer').value,
+    interval: parseInt($('fInt').value||'300',10), excludes: $('fExc').value,
+    bwlimit: $('fBw').value.trim(), delete: $('fDel').checked, enabled: $('fOn').checked,
+  };
+  const r = await api('/api/tasks/save', {task});
+  if (!r.ok) return toast(r.error || '保存失败');
+  closeModal(); toast('已保存'); refresh();
+}
+async function delTask(id){
+  if (!confirm('删除这个任务？日志会保留。')) return;
+  await api('/api/tasks/delete', {id}); toast('已删除'); refresh();
+}
+async function runTask(id){
+  const r = await api('/api/tasks/run', {id});
+  toast(r.ok ? '已开始同步，稍后看结果' : (r.error||'启动失败'));
+  setTimeout(refresh, 1200);
+}
+
+/* ---------- 配对 ---------- */
+async function scan(){
+  $('btnScan').disabled = true;
+  $('scanResult').innerHTML = '<div class="empty">正在扫描，大约几秒…</div>';
+  const r = await api('/api/discover', {});
+  $('btnScan').disabled = false;
+  if (!r.ok) return $('scanResult').innerHTML = `<div class="empty">${esc(r.error)}</div>`;
+  if (!r.nodes.length) return $('scanResult').innerHTML = '<div class="empty">没发现别的设备，确认对方已启动、在同一网段</div>';
+  $('scanResult').innerHTML = r.nodes.map(n=>`
+    <div class="item">
+      <div class="t">${esc(n.node_name)} <span class="badge ${n.paired?'ok':'off'}">${n.paired?'已配对':'未配对'}</span></div>
+      <div class="s">${esc(n.ip)} · v${esc(n.version||'')}</div>
+      ${n.paired?'':`<div class="row" style="margin-top:10px">
+        <input placeholder="对方配对码" id="code_${esc(n.ip).replace(/\./g,'_')}" style="max-width:160px">
+        <button class="btn primary" onclick="pairFromScan('${esc(n.ip)}','${n.web_port||8080}','${esc(n.ip).replace(/\./g,'_')}')">配对</button>
+      </div>`}
+    </div>`).join('');
+}
+async function pairFromScan(ip, port, key){
+  const code = $('code_'+key).value.trim();
+  if (!code) return toast('先填对方配对码');
+  const r = await api('/api/pair', {host: ip, web_port: port, code});
+  if (!r.ok) return toast(r.error || '配对失败');
+  toast('配对成功'); refresh();
+}
+async function pairManual(){
+  const host = $('pairIp').value.trim(), code = $('pairCode').value.trim();
+  if (!host || !code) return toast('IP 和配对码都要填');
+  const r = await api('/api/pair', {host, web_port: parseInt($('pairPort').value||'8080',10), code});
+  if (!r.ok) return toast(r.error || '配对失败');
+  toast('配对成功'); $('pairIp').value=''; $('pairCode').value=''; refresh();
+}
+async function delPeer(id){
+  if (!confirm('解除配对？相关任务会被一起删除。')) return;
+  await api('/api/peers/delete', {id}); toast('已解除'); refresh();
+}
+
+/* ---------- 设置 ---------- */
+async function saveSettings(){
+  const r = await api('/api/settings', {node_name: $('setName').value, allow_receive: $('setRecv').checked});
+  toast(r.ok ? '已保存' : '保存失败'); refresh();
+}
+async function regenCode(){
+  if (!confirm('重新生成配对码？旧的配对码立即失效。')) return;
+  await api('/api/settings', {new_pair_code: true}); toast('已换新配对码'); refresh();
+}
+function copyPub(){
+  navigator.clipboard?.writeText($('setPub').textContent);
+  toast('已复制');
+}
+async function regenKeys(){
+  if (!confirm('重新生成密钥对？已配对设备全部需要重新配对。')) return;
+  const r = await api('/api/keys/regenerate', {});
+  toast(r.ok ? '已生成新密钥' : '失败'); refresh();
+}
+
+/* ---------- 日志 ---------- */
+async function loadLogs(){
+  const tid = $('logTask').value || 'system';
+  const r = await api('/api/logs?task=' + encodeURIComponent(tid));
+  $('logBox').textContent = (r.lines && r.lines.length) ? r.lines.join('\n') : '暂无日志';
+  $('logBox').scrollTop = $('logBox').scrollHeight;
+}
+
+/* ---------- 导航 ---------- */
+const TABS = ['overview','tasks','pair','logs','settings'];
+function showTab(name){
+  if (!TABS.includes(name)) name = 'overview';
+  document.querySelectorAll('nav button').forEach(x=>x.classList.toggle('on', x.dataset.tab===name));
+  TABS.forEach(t=>{ $('tab-'+t).hidden = (t!==name); });
+  if (name==='logs') loadLogs();
+  if (location.hash.slice(1) !== name) history.replaceState(null,'','#'+name);
+}
+document.querySelectorAll('nav button').forEach(b=>{ b.onclick = ()=>showTab(b.dataset.tab); });
+window.addEventListener('hashchange', ()=>showTab(location.hash.slice(1)));
+showTab(location.hash.slice(1) || 'overview');
+$('mask').onclick = e => { if (e.target === $('mask')) closeModal(); };
+
+refresh();
+setInterval(()=>{ if(!document.hidden) refresh(); }, 3000);
+
+</script>
+</body>
+</html>

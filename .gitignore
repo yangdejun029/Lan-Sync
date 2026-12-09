@@ -1,0 +1,9 @@
+# 运行时数据，不进仓库
+data/
+config/
+ssh/
+
+# 系统垃圾
+.DS_Store
+Thumbs.db
+*.log

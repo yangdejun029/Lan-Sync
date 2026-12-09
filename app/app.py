@@ -1,0 +1,551 @@
+#!/usr/bin/env python3
+"""lan-sync 控制台：一个容器同时扮演「接收端」和「发送端」，带 Web UI。
+
+只用标准库，镜像里不需要 pip 装任何东西。
+"""
+import concurrent.futures
+import json
+import os
+import re
+import secrets
+import socket
+import subprocess
+import threading
+import time
+import urllib.error
+import urllib.request
+from collections import deque
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+APP_VERSION = "2.0.0"
+CONFIG_DIR = Path(os.environ.get("CONFIG_DIR", "/config"))
+DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
+SSH_DIR = Path(os.environ.get("SSH_DIR", "/ssh"))
+WEB_PORT = int(os.environ.get("WEB_PORT", "8080"))
+WEB_ROOT = Path(os.environ.get("WEB_ROOT", "/app/web"))
+SSHD_CTL = os.environ.get("SSHD_CTL", "/opt/lansync/sshd-ctl.sh")
+SSH_PORT = int(os.environ.get("SSH_PORT", "2222"))
+SYNC_USER = os.environ.get("SYNC_USER", "sync")
+CONFIG_FILE = CONFIG_DIR / "config.json"
+KEYS_DIR = SSH_DIR / "keys"
+KEY_FILE = KEYS_DIR / "id_ed25519"
+AUTH_KEYS = SSH_DIR / "authorized_keys"
+KNOWN_HOSTS = Path(os.environ.get("KNOWN_HOSTS", "/root/.ssh/known_hosts"))
+LOG_DIR = CONFIG_DIR / "logs"
+
+cfg_lock = threading.RLock()
+cfg = {}
+running = {}          # task_id -> bool
+task_logs = {}        # task_id -> deque[str]
+task_status = {}      # task_id -> dict
+
+
+# ---------------------------------------------------------------- 配置
+def default_config():
+    return {
+        "node_name": socket.gethostname() or "lan-sync",
+        "pair_code": "".join(secrets.choice("0123456789") for _ in range(6)),
+        "allow_receive": True,
+        "ssh_port": SSH_PORT,
+        "web_port": WEB_PORT,
+        "peers": [],
+        "tasks": [],
+        "incoming": [],
+    }
+
+
+def load_config():
+    global cfg
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    if CONFIG_FILE.exists():
+        try:
+            cfg = json.loads(CONFIG_FILE.read_text("utf-8"))
+        except Exception:
+            cfg = default_config()
+    else:
+        cfg = default_config()
+    base = default_config()
+    for k, v in base.items():
+        cfg.setdefault(k, v)
+    save_config()
+
+
+def save_config():
+    with cfg_lock:
+        tmp = CONFIG_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), "utf-8")
+        tmp.replace(CONFIG_FILE)
+
+
+def new_id(prefix):
+    return prefix + secrets.token_hex(4)
+
+
+# ---------------------------------------------------------------- 工具
+def local_ip():
+    try:
+        out = subprocess.run(["ip", "route", "get", "1.1.1.1"], capture_output=True, text=True, timeout=5).stdout
+        m = re.search(r"src\s+(\S+)", out)
+        if m:
+            return m.group(1)
+    except Exception:
+        pass
+    try:
+        return socket.gethostbyname(socket.gethostname())
+    except Exception:
+        return "127.0.0.1"
+
+
+def ssh_prefix(peer, key=KEY_FILE):
+    return [
+        "ssh", "-p", str(peer.get("port", SSH_PORT)), "-i", str(key),
+        "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new",
+        "-o", f"UserKnownHostsFile={KNOWN_HOSTS}", "-o", "ConnectTimeout=5",
+        "-o", "ServerAliveInterval=30", "-o", "LogLevel=ERROR",
+    ]
+
+
+def ensure_keypair():
+    KEYS_DIR.mkdir(parents=True, exist_ok=True)
+    KEY_FILE.chmod(0o600) if KEY_FILE.exists() else None
+    if not KEY_FILE.exists():
+        subprocess.run(["ssh-keygen", "-t", "ed25519", "-N", "", "-C", "lan-sync",
+                        "-f", str(KEY_FILE), "-q"], check=True)
+        KEY_FILE.chmod(0o600)
+        (KEYS_DIR / "id_ed25519.pub").chmod(0o644)
+
+
+def pubkey():
+    p = KEYS_DIR / "id_ed25519.pub"
+    return p.read_text("utf-8").strip() if p.exists() else ""
+
+
+def log_line(task_id, text):
+    buf = task_logs.setdefault(task_id, deque(maxlen=800))
+    stamp = time.strftime("%m-%d %H:%M:%S")
+    for line in str(text).rstrip().splitlines():
+        buf.append(f"[{stamp}] {line}")
+    try:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        with open(LOG_DIR / f"{task_id}.log", "a", encoding="utf-8") as f:
+            f.write("\n".join(f"[{stamp}] {l}" for l in str(text).rstrip().splitlines()) + "\n")
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------- 同步
+def build_rsync(task, peer):
+    src = task["src"]
+    dst = task.get("dst") or src
+    args = [
+        "rsync", "-a", "--numeric-ids", "--partial", "--human-readable", "--stats",
+        "--modify-window=2", "--exclude=.rsync-partial",
+    ]
+    if task.get("delete"):
+        args.append("--delete")
+    if task.get("bwlimit"):
+        args.append(f"--bwlimit={int(task['bwlimit'])}")
+    for pat in str(task.get("excludes", "")).split():
+        args.append(f"--exclude={pat}")
+    extra = str(task.get("extra", "")).split()
+    args += extra
+    ssh_cmd = " ".join(ssh_prefix(peer))
+    args += ["-e", ssh_cmd, f"{src.rstrip('/')}/", f"{SYNC_USER}@{peer['host']}:{dst.rstrip('/')}/"]
+    return args
+
+
+def parse_stats(out):
+    files = re.search(r"Number of regular files transferred:\s*([\d,]+)", out)
+    size = re.search(r"Total transferred file size:\s*([\d,\.]+\s*\w*)\s*bytes", out)
+    return (int(files.group(1).replace(",", "")) if files else 0,
+            size.group(1).strip() if size else "0")
+
+
+def mark_failed(task, result, msg):
+    """失败也要记一次时间，否则调度器会每 3 秒重试一遍，把日志刷满。"""
+    try:
+        with cfg_lock:
+            task["last_run"] = time.time()
+            task["last_result"] = result
+            task["last_error"] = msg[:200]
+            save_config()
+    except Exception:
+        pass
+
+
+def run_task(task_id, manual=False):
+    with cfg_lock:
+        task = next((t for t in cfg["tasks"] if t["id"] == task_id), None)
+        peer = next((p for p in cfg["peers"] if p["id"] == task["peer_id"]), None) if task else None
+    if not task or not peer:
+        return {"ok": False, "error": "任务或目标节点不存在"}
+    if running.get(task_id):
+        return {"ok": False, "error": "这一轮还没跑完"}
+
+    running[task_id] = True
+    status = task_status.setdefault(task_id, {})
+    status.update({"state": "running", "started": time.time()})
+    try:
+        if not Path(task["src"]).is_dir():
+            raise RuntimeError(f"源目录不存在：{task['src']}")
+        args = build_rsync(task, peer)
+        log_line(task_id, f"开始：{task['src']} → {peer['name']}({peer['host']}:{task.get('dst') or task['src']})")
+        proc = subprocess.run(args, capture_output=True, text=True, timeout=int(task.get("timeout", 86400)))
+        out = (proc.stdout or "") + (proc.stderr or "")
+        files, size = parse_stats(out)
+        keep = [l for l in out.splitlines() if re.search(
+            r"transferred file size|regular files transferred|error|denied|failed|No space|Broken pipe", l, re.I)]
+        if keep:
+            log_line(task_id, "\n".join(keep))
+        ok = proc.returncode == 0 or proc.returncode == 24
+        with cfg_lock:
+            task["last_run"] = time.time()
+            task["last_result"] = "ok" if ok else "error"
+            task["last_files"] = files
+            task["last_size"] = size
+            task["last_code"] = proc.returncode
+            save_config()
+        status.update({"state": "ok" if ok else "error", "finished": time.time(),
+                       "files": files, "size": size, "code": proc.returncode})
+        log_line(task_id, f"结束：{'成功' if ok else '失败'}，本次传输 {files} 个文件 / {size} bytes（退出码 {proc.returncode}）")
+        return {"ok": ok, "files": files, "size": size, "code": proc.returncode}
+    except subprocess.TimeoutExpired:
+        log_line(task_id, "超时，已中断")
+        status.update({"state": "error", "finished": time.time()})
+        mark_failed(task, "error", "超时")
+        return {"ok": False, "error": "超时"}
+    except Exception as e:
+        log_line(task_id, f"异常：{e}")
+        status.update({"state": "error", "finished": time.time()})
+        mark_failed(task, "error", str(e))
+        return {"ok": False, "error": str(e)}
+    finally:
+        running[task_id] = False
+
+
+def start_task_async(task_id, manual=False):
+    threading.Thread(target=run_task, args=(task_id, manual), daemon=True).start()
+
+
+def scheduler_loop():
+    while True:
+        try:
+            now = time.time()
+            for t in list(cfg.get("tasks", [])):
+                if not t.get("enabled") or running.get(t["id"]):
+                    continue
+                if now - float(t.get("last_run") or 0) >= int(t.get("interval", 300)):
+                    start_task_async(t["id"])
+        except Exception as e:
+            print("scheduler error:", e, flush=True)
+        time.sleep(3)
+
+
+def peer_online(peer):
+    try:
+        r = subprocess.run(ssh_prefix(peer) + [f"{SYNC_USER}@{peer['host']}", "echo LAN_SYNC_OK"],
+                           capture_output=True, text=True, timeout=10)
+        return "LAN_SYNC_OK" in (r.stdout or "")
+    except Exception:
+        return False
+
+
+def monitor_loop():
+    while True:
+        for p in list(cfg.get("peers", [])):
+            try:
+                p["online"] = peer_online(p)
+                p["checked"] = time.time()
+            except Exception:
+                p["online"] = False
+        time.sleep(20)
+
+
+# ---------------------------------------------------------------- 配对 / 发现
+def http_json(url, payload=None, timeout=4):
+    data = json.dumps(payload).encode() if payload is not None else None
+    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode() or "{}")
+
+
+def discover(port=WEB_PORT):
+    my_ip = local_ip()
+    net = my_ip.rsplit(".", 1)[0]
+    found = []
+
+    def probe(i):
+        ip = f"{net}.{i}"
+        if ip == my_ip:
+            return None
+        try:
+            info = http_json(f"http://{ip}:{port}/api/info", timeout=1.2)
+            info["ip"] = ip
+            info["web_port"] = port
+            return info
+        except Exception:
+            return None
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=64) as ex:
+        for r in ex.map(probe, range(1, 255)):
+            if r:
+                found.append(r)
+    known = {p["host"] for p in cfg.get("peers", [])}
+    for f in found:
+        f["paired"] = f["ip"] in known
+    return found
+
+
+def pair_with(host, code, web_port=WEB_PORT):
+    """主动向对端发起配对：把本机公钥交给对端，对端校验配对码后加入 authorized_keys。"""
+    info = http_json(f"http://{host}:{web_port}/api/info", timeout=4)
+    resp = http_json(f"http://{host}:{web_port}/api/pair_request", {
+        "code": str(code).strip(),
+        "pubkey": pubkey(),
+        "from_name": cfg["node_name"],
+    }, timeout=6)
+    if not resp.get("ok"):
+        raise RuntimeError(resp.get("error") or "对端拒绝了配对")
+    peer = {
+        "id": new_id("p"),
+        "name": resp.get("node_name") or info.get("node_name") or host,
+        "host": host,
+        "port": int(resp.get("ssh_port") or SSH_PORT),
+        "web_port": web_port,
+        "online": True,
+        "checked": time.time(),
+    }
+    with cfg_lock:
+        cfg["peers"] = [p for p in cfg["peers"] if p["host"] != host]
+        cfg["peers"].append(peer)
+        save_config()
+    log_line("system", f"已与 {peer['name']}（{host}）配对")
+    return peer
+
+
+def add_authorized_key(key):
+    AUTH_KEYS.parent.mkdir(parents=True, exist_ok=True)
+    key = key.strip()
+    if not key.startswith("ssh-"):
+        raise ValueError("公钥格式不对")
+    existing = AUTH_KEYS.read_text("utf-8").splitlines() if AUTH_KEYS.exists() else []
+    if key not in existing:
+        existing.append(key)
+        AUTH_KEYS.write_text("\n".join(existing) + "\n", "utf-8")
+        AUTH_KEYS.chmod(0o600)
+
+
+def sshd_ctl(action):
+    try:
+        subprocess.run(["bash", SSHD_CTL, action], capture_output=True, timeout=20)
+    except Exception:
+        pass
+
+
+def sshd_running():
+    try:
+        r = subprocess.run(["bash", SSHD_CTL, "status"], capture_output=True, text=True, timeout=10)
+        return "running" in (r.stdout or "")
+    except Exception:
+        return False
+
+
+# ---------------------------------------------------------------- HTTP
+def snapshot():
+    state = {}
+    for t in cfg.get("tasks", []):
+        st = dict(task_status.get(t["id"], {}))
+        st["running"] = bool(running.get(t["id"]))
+        state[t["id"]] = st
+    return {
+        "version": APP_VERSION,
+        "node_name": cfg["node_name"],
+        "pair_code": cfg["pair_code"],
+        "ip": local_ip(),
+        "web_port": cfg["web_port"],
+        "ssh_port": cfg["ssh_port"],
+        "allow_receive": cfg["allow_receive"],
+        "sshd_running": sshd_running(),
+        "pubkey": pubkey(),
+        "peers": cfg["peers"],
+        "tasks": cfg["tasks"],
+        "incoming": cfg.get("incoming", []),
+        "status": state,
+        "data_dir": str(DATA_DIR),
+    }
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "lan-sync/" + APP_VERSION
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        pass
+
+    # -- helpers
+    def send_json(self, obj, code=200):
+        body = json.dumps(obj, ensure_ascii=False).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def send_file(self, path: Path, ctype="text/html; charset=utf-8"):
+        if not path.exists():
+            return self.send_json({"ok": False, "error": "not found"}, 404)
+        body = path.read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def body(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(n) if n else b"{}"
+        try:
+            return json.loads(raw.decode() or "{}")
+        except Exception:
+            return {}
+
+    # -- routes
+    def do_GET(self):
+        p = self.path.split("?")[0]
+        if p in ("/", "/index.html"):
+            return self.send_file(WEB_ROOT / "index.html")
+        if p == "/api/info":
+            return self.send_json({
+                "node_name": cfg["node_name"], "ssh_port": cfg["ssh_port"],
+                "web_port": cfg["web_port"], "version": APP_VERSION,
+            })
+        if p == "/api/state":
+            return self.send_json(snapshot())
+        if p == "/api/logs":
+            qs = self.path.split("?", 1)[1] if "?" in self.path else ""
+            tid = re.search(r"task=([^&]+)", qs)
+            tid = tid.group(1) if tid else "system"
+            return self.send_json({"task": tid, "lines": list(task_logs.get(tid, []))})
+        return self.send_json({"ok": False, "error": "not found"}, 404)
+
+    def do_POST(self):
+        p = self.path.split("?")[0]
+        d = self.body()
+
+        if p == "/api/pair_request":
+            if str(d.get("code", "")).strip() != cfg["pair_code"]:
+                return self.send_json({"ok": False, "error": "配对码不正确"})
+            try:
+                add_authorized_key(d.get("pubkey", ""))
+            except Exception as e:
+                return self.send_json({"ok": False, "error": str(e)})
+            name = d.get("from_name") or "未命名设备"
+            with cfg_lock:
+                cfg["incoming"] = [i for i in cfg.get("incoming", []) if i.get("name") != name]
+                cfg["incoming"].append({"name": name, "at": time.time()})
+                save_config()
+            log_line("system", f"{name} 已配对进来，现在可以把数据推给本机了")
+            return self.send_json({"ok": True, "node_name": cfg["node_name"], "ssh_port": cfg["ssh_port"]})
+
+        if p == "/api/pair":
+            try:
+                peer = pair_with(d.get("host", "").strip(), d.get("code", ""), int(d.get("web_port") or WEB_PORT))
+                return self.send_json({"ok": True, "peer": peer})
+            except Exception as e:
+                return self.send_json({"ok": False, "error": str(e)})
+
+        if p == "/api/discover":
+            try:
+                return self.send_json({"ok": True, "nodes": discover(int(d.get("web_port") or WEB_PORT))})
+            except Exception as e:
+                return self.send_json({"ok": False, "error": str(e)})
+
+        if p == "/api/peers/delete":
+            with cfg_lock:
+                cfg["peers"] = [x for x in cfg["peers"] if x["id"] != d.get("id")]
+                cfg["tasks"] = [t for t in cfg["tasks"] if t["peer_id"] != d.get("id")]
+                save_config()
+            return self.send_json({"ok": True})
+
+        if p == "/api/tasks/save":
+            t = d.get("task") or {}
+            if not t.get("src") or not t.get("peer_id"):
+                return self.send_json({"ok": False, "error": "同步目录和目标节点都必须填"})
+            with cfg_lock:
+                if t.get("id"):
+                    old = next((x for x in cfg["tasks"] if x["id"] == t["id"]), None)
+                    if not old:
+                        return self.send_json({"ok": False, "error": "任务不存在"})
+                    old.update({k: t[k] for k in ("name", "src", "dst", "peer_id", "interval",
+                                                  "excludes", "delete", "enabled", "bwlimit", "extra")
+                                if k in t})
+                    task = old
+                else:
+                    task = {
+                        "id": new_id("t"), "name": t.get("name") or "未命名任务",
+                        "src": t["src"], "dst": t.get("dst") or t["src"], "peer_id": t["peer_id"],
+                        "interval": int(t.get("interval") or 300), "excludes": t.get("excludes", ""),
+                        "delete": bool(t.get("delete")), "enabled": bool(t.get("enabled", True)),
+                        "bwlimit": t.get("bwlimit", ""), "extra": t.get("extra", ""),
+                        "last_run": 0, "last_result": "", "last_files": 0, "last_size": "0",
+                    }
+                    cfg["tasks"].append(task)
+                save_config()
+            return self.send_json({"ok": True, "task": task})
+
+        if p == "/api/tasks/delete":
+            with cfg_lock:
+                cfg["tasks"] = [t for t in cfg["tasks"] if t["id"] != d.get("id")]
+                save_config()
+            return self.send_json({"ok": True})
+
+        if p == "/api/tasks/run":
+            tid = d.get("id")
+            start_task_async(tid, manual=True)
+            return self.send_json({"ok": True})
+
+        if p == "/api/settings":
+            with cfg_lock:
+                if d.get("node_name"):
+                    cfg["node_name"] = str(d["node_name"])[:40]
+                if "allow_receive" in d:
+                    want = bool(d["allow_receive"])
+                    if want != cfg["allow_receive"]:
+                        cfg["allow_receive"] = want
+                        sshd_ctl("start" if want else "stop")
+                if d.get("pair_code"):
+                    cfg["pair_code"] = re.sub(r"\D", "", str(d["pair_code"]))[:8] or cfg["pair_code"]
+                if d.get("new_pair_code"):
+                    cfg["pair_code"] = "".join(secrets.choice("0123456789") for _ in range(6))
+                save_config()
+            return self.send_json({"ok": True, "state": snapshot()})
+
+        if p == "/api/keys/regenerate":
+            try:
+                for f in (KEY_FILE, KEYS_DIR / "id_ed25519.pub"):
+                    if f.exists():
+                        f.unlink()
+                ensure_keypair()
+                return self.send_json({"ok": True, "pubkey": pubkey()})
+            except Exception as e:
+                return self.send_json({"ok": False, "error": str(e)})
+
+        return self.send_json({"ok": False, "error": "not found"}, 404)
+
+
+def main():
+    load_config()
+    ensure_keypair()
+    KNOWN_HOSTS.parent.mkdir(parents=True, exist_ok=True)
+    KNOWN_HOSTS.touch()
+    threading.Thread(target=scheduler_loop, daemon=True).start()
+    threading.Thread(target=monitor_loop, daemon=True).start()
+    print(f"lan-sync {APP_VERSION} 启动：http://{local_ip()}:{WEB_PORT}", flush=True)
+    ThreadingHTTPServer(("0.0.0.0", WEB_PORT), Handler).serve_forever()
+
+
+if __name__ == "__main__":
+    main()

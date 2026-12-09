@@ -1,0 +1,28 @@
+# lan-sync：局域网自动增量同步 + Web 控制台
+# 两台机器用同一份 compose，哪台当源、哪台当目标，在网页里点一下就行
+services:
+  lan-sync:
+    build: .
+    image: lan-sync:latest
+    container_name: lan-sync
+    restart: unless-stopped
+    # host 网络：控制台和 sshd 直接监听在宿主机上，局域网里可直连，自动发现也靠它
+    network_mode: host
+    environment:
+      WEB_PORT: "8080"
+      SSH_PORT: "2222"
+      SYNC_USER: sync
+      # 与本机登录用户保持一致（Linux 一般 1000，群晖常见 1026）
+      PUID: "1000"
+      PGID: "1000"
+      TZ: Asia/Shanghai
+    volumes:
+      - ./data:/data       # 同步的数据放这里，也可以在下面追加别的宿主目录
+      - ./config:/config   # 配置、密钥、日志
+      - ./ssh:/ssh         # authorized_keys 与 sshd 主机密钥
+      # - /mnt/disk1/photos:/data/photos
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
