@@ -44,6 +44,21 @@ docker run -d --name lan-sync --restart unless-stopped --network host \
 
 镜像地址规则：`ghcr.io/<用户名小写>/<仓库名小写>:latest`。
 
+## 以后怎么更新
+
+改代码 → 推仓库 → GitHub Actions 自动构建新镜像 → 各设备拉一次新镜像重启，配置和数据都在挂载目录里，不会丢。
+
+设备上用 compose 装的话，更新就两条命令：
+
+```bash
+docker compose -f docker-compose.image.yml pull
+docker compose -f docker-compose.image.yml up -d
+```
+
+用 `docker run` 装的话，删掉容器重新跑一遍同样的 `docker run` 即可（`./data`、`./config`、`./ssh` 是挂载的，删容器不影响数据）。
+
+想固定版本不被 `latest` 带着走，启动时指定 `GHCR_IMAGE=ghcr.io/yangdejun029/lan-sync:2.0.0`。
+
 ## 第一次使用（两台机器都装好后）
 
 1. 打开 A 的控制台，在「设备配对」里点**扫描局域网**，会自动列出同网段的另一台机器。
