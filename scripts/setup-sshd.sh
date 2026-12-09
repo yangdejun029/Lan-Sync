@@ -2,7 +2,7 @@
 # 接收端初始化：建同步账号、装公钥、生成主机密钥、写 sshd 配置并启动
 set -uo pipefail
 
-SSH_PORT="${SSH_PORT:-2222}"
+SSH_PORT="${SSH_PORT:-19722}"
 SYNC_USER="${SYNC_USER:-sync}"
 PUID="${PUID:-1000}"
 PGID="${PGID:-1000}"

@@ -20,15 +20,15 @@ COPY app/ /app/
 COPY scripts/ /opt/lansync/
 RUN chmod +x /opt/lansync/*.sh
 
-ENV WEB_PORT=8080 \
-    SSH_PORT=2222 \
+ENV WEB_PORT=18089 \
+    SSH_PORT=19722 \
     SYNC_USER=sync \
     PUID=1000 \
     PGID=1000 \
     TZ=Asia/Shanghai
 
 VOLUME ["/data", "/ssh", "/config"]
-EXPOSE 8080 2222
+EXPOSE 18089 19722
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD curl -fs "http://127.0.0.1:${WEB_PORT}/api/info" >/dev/null || exit 1

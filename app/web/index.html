@@ -131,7 +131,7 @@
       <h3>自动发现同局域网设备</h3>
       <div class="row">
         <button class="btn primary" id="btnScan" onclick="scan()">扫描局域网</button>
-        <span class="hint" style="margin:0">会扫描本机所在网段的 8080 端口</span>
+        <span class="hint" style="margin:0">会扫描本机所在网段的 18089 端口</span>
       </div>
       <div id="scanResult" style="margin-top:14px"></div>
     </div>
@@ -139,7 +139,7 @@
       <h3>手动配对</h3>
       <div class="row" style="align-items:flex-end">
         <label class="field" style="flex:2;margin:0"><span>对方 IP</span><input id="pairIp" placeholder="192.168.1.23"></label>
-        <label class="field" style="flex:1;margin:0"><span>控制台端口</span><input id="pairPort" value="8080"></label>
+        <label class="field" style="flex:1;margin:0"><span>控制台端口</span><input id="pairPort" value="18089"></label>
         <label class="field" style="flex:1;margin:0"><span>配对码</span><input id="pairCode" placeholder="6 位数字"></label>
         <button class="btn primary" style="margin-bottom:12px" onclick="pairManual()">配对</button>
       </div>
@@ -359,7 +359,7 @@ async function scan(){
       <div class="s">${esc(n.ip)} · v${esc(n.version||'')}</div>
       ${n.paired?'':`<div class="row" style="margin-top:10px">
         <input placeholder="对方配对码" id="code_${esc(n.ip).replace(/\./g,'_')}" style="max-width:160px">
-        <button class="btn primary" onclick="pairFromScan('${esc(n.ip)}','${n.web_port||8080}','${esc(n.ip).replace(/\./g,'_')}')">配对</button>
+        <button class="btn primary" onclick="pairFromScan('${esc(n.ip)}','${n.web_port||18089}','${esc(n.ip).replace(/\./g,'_')}')">配对</button>
       </div>`}
     </div>`).join('');
 }
@@ -373,7 +373,7 @@ async function pairFromScan(ip, port, key){
 async function pairManual(){
   const host = $('pairIp').value.trim(), code = $('pairCode').value.trim();
   if (!host || !code) return toast('IP 和配对码都要填');
-  const r = await api('/api/pair', {host, web_port: parseInt($('pairPort').value||'8080',10), code});
+  const r = await api('/api/pair', {host, web_port: parseInt($('pairPort').value||'18089',10), code});
   if (!r.ok) return toast(r.error || '配对失败');
   toast('配对成功'); $('pairIp').value=''; $('pairCode').value=''; refresh();
 }

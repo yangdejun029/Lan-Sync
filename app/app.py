@@ -18,14 +18,14 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.1.0"
 CONFIG_DIR = Path(os.environ.get("CONFIG_DIR", "/config"))
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
 SSH_DIR = Path(os.environ.get("SSH_DIR", "/ssh"))
-WEB_PORT = int(os.environ.get("WEB_PORT", "8080"))
+WEB_PORT = int(os.environ.get("WEB_PORT", "18089"))
 WEB_ROOT = Path(os.environ.get("WEB_ROOT", "/app/web"))
 SSHD_CTL = os.environ.get("SSHD_CTL", "/opt/lansync/sshd-ctl.sh")
-SSH_PORT = int(os.environ.get("SSH_PORT", "2222"))
+SSH_PORT = int(os.environ.get("SSH_PORT", "19722"))
 SYNC_USER = os.environ.get("SYNC_USER", "sync")
 CONFIG_FILE = CONFIG_DIR / "config.json"
 KEYS_DIR = SSH_DIR / "keys"

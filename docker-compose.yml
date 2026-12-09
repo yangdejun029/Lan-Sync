@@ -9,8 +9,8 @@ services:
     # host 网络：控制台和 sshd 直接监听在宿主机上，局域网里可直连，自动发现也靠它
     network_mode: host
     environment:
-      WEB_PORT: "8080"
-      SSH_PORT: "2222"
+      WEB_PORT: "18089"
+      SSH_PORT: "19722"
       SYNC_USER: sync
       # 与本机登录用户保持一致（Linux 一般 1000，群晖常见 1026）
       PUID: "1000"

@@ -2,7 +2,7 @@
 # 容器启动：先把 sshd（接收端）拉起来，再把 Web 控制台跑起来
 set -uo pipefail
 
-SSH_PORT="${SSH_PORT:-2222}"
+SSH_PORT="${SSH_PORT:-19722}"
 ALLOW_RECEIVE="${ALLOW_RECEIVE:-1}"
 
 log() { printf '[%s] [init] %s\n' "$(date '+%F %T')" "$*"; }

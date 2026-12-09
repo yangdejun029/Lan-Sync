@@ -2,7 +2,7 @@
 # 运行中开关接收端：sshd-ctl.sh start|stop|status
 set -uo pipefail
 
-SSH_PORT="${SSH_PORT:-2222}"
+SSH_PORT="${SSH_PORT:-19722}"
 SSHD_CONF=/etc/ssh/sshd_config.lansync
 
 case "${1:-status}" in
