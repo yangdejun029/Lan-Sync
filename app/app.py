@@ -8,6 +8,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import socket
 import subprocess
 import threading
@@ -19,7 +20,7 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-APP_VERSION = "2.5.0"
+APP_VERSION = "2.6.0"
 CONFIG_DIR = Path(os.environ.get("CONFIG_DIR", "/config"))
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
 SSH_DIR = Path(os.environ.get("SSH_DIR", "/ssh"))
@@ -56,6 +57,7 @@ def default_config():
         "notify": {"enabled": False, "webhook": "", "on": "fail",
                    "offline_enabled": False, "offline_hours": 24},
         "ui_browse": True,
+        "ui_diag": True,
     }
 
 
@@ -319,6 +321,92 @@ def mark_failed(task, result, msg):
         pass
 
 
+def _classify_ssh_error(text):
+    """把 ssh 的报错翻译成能直接照着做的提示。"""
+    t = (text or "").lower()
+    if "host key verification failed" in t or "identification has changed" in t:
+        return ("hostkey", "对方的 SSH 主机指纹变了（通常是那台机器重装过容器或没挂载 /ssh 卷）。"
+                           "在本机控制台点「重置对方指纹」再同步一次即可。")
+    if "permission denied" in t:
+        return ("auth", "密码/密钥被拒。对方把本机删掉过，或者对方的 authorized_keys 不是最新——"
+                       "去「设备配对」重新配对一次。")
+    if "connection refused" in t:
+        return ("refused", "端口能到但没人接。对方容器里的 sshd 没起来，或接收端被关掉了——"
+                          "去对方控制台的「设置」确认接收端开着，或重启对方容器。")
+    if "connection timed out" in t or "no route to host" in t or "unreachable" in t:
+        return ("net", "网络层不通。两台机器不在同一局域网、对方关机或休眠了、或者对方 IP 变了。")
+    if "connection closed" in t or "reset by peer" in t:
+        return ("closed", "连接被断开，通常是对方 sshd 异常退出或端口被其它程序占用。")
+    return ("other", "未知错误，看上面的原始报错。")
+
+
+def diagnose_task(task_id):
+    with cfg_lock:
+        task = next((t for t in cfg.get("tasks", []) if t["id"] == task_id), None)
+        peer = next((p for p in cfg.get("peers", []) if p["id"] == task.get("peer_id")), None) if task else None
+    if not task or not peer:
+        return {"ok": False, "error": "任务或对端不存在", "steps": []}
+
+    steps = []
+
+    def add(name, ok, detail=""):
+        steps.append({"name": name, "ok": bool(ok), "detail": str(detail)[:400]})
+        return ok
+
+    src = task["src"].rstrip("/")
+    dst = (task.get("dst") or task["src"]).rstrip("/")
+    direction = task.get("direction", "push")
+    add("本机目录存在", Path(src).is_dir(), src)
+
+    host, port = peer["host"], int(peer.get("port", SSH_PORT))
+    try:
+        socket.setdefaulttimeout(5)
+        with socket.create_connection((host, port), timeout=5):
+            pass
+        add("对端端口可连接", True, f"{host}:{port}")
+    except Exception as e:
+        add("对端端口可连接", False, f"{host}:{port} —— {e}")
+        return {"ok": False, "steps": steps,
+                "hint": "连不上对方的 SSH 端口。先确认对方设备开机、和本机在同一局域网，"
+                        "再确认对方容器在运行、接收端开着。"}
+
+    p = subprocess.run(ssh_prefix(peer) + [f"{SYNC_USER}@{host}", "echo LAN_SYNC_OK"],
+                       capture_output=True, text=True, timeout=30)
+    raw = (p.stderr or "").strip()
+    authed = p.returncode == 0 and "LAN_SYNC_OK" in (p.stdout or "")
+    add("SSH 免密钥登录", authed, raw.splitlines()[-1] if raw else f"退出码 {p.returncode}")
+    if not authed:
+        kind, hint = _classify_ssh_error(raw)
+        return {"ok": False, "steps": steps, "hint": hint, "kind": kind}
+
+    remote_dir = dst if direction in ("push", "both") else src
+    q = subprocess.run(ssh_prefix(peer) + [
+        f"{SYNC_USER}@{host}",
+        f"test -d {shlex.quote(remote_dir)} && echo YES || echo NO; "
+        f"test -w {shlex.quote(remote_dir)} && echo W || echo RO"
+    ], capture_output=True, text=True, timeout=30)
+    out = (q.stdout or "")
+    exists = "YES" in out
+    add("对端目录存在", exists, remote_dir if exists else f"{remote_dir}（不存在，推送时会自动建，但父目录必须在）")
+    if exists:
+        add("对端目录可写", "W" in out, "可写" if "W" in out else "只读，检查 PUID/PGID 与宿主机权限")
+    return {"ok": all(x["ok"] for x in steps), "steps": steps}
+
+
+def forget_host(peer_id):
+    with cfg_lock:
+        peer = next((p for p in cfg.get("peers", []) if p["id"] == peer_id), None)
+    if not peer:
+        return {"ok": False, "error": "对端不存在"}
+    try:
+        subprocess.run(["ssh-keygen", "-R", str(peer["host"]), "-f", str(KNOWN_HOSTS)],
+                       capture_output=True, text=True, timeout=20)
+        log_line("system", f"已清除 {peer['name']} 的主机指纹，下次连接会重新记录")
+        return {"ok": True}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
 def run_task(task_id, manual=False):
     with cfg_lock:
         task = next((t for t in cfg["tasks"] if t["id"] == task_id), None)
@@ -353,7 +441,19 @@ def run_task(task_id, manual=False):
                 log_line(task_id, "\n".join(keep))
             if not (proc.returncode == 0 or proc.returncode == 24):
                 ok = False
-                err = f"rsync 退出码 {proc.returncode}"
+                tail = ""
+                for line in (proc.stderr or "").splitlines():
+                    line = line.strip()
+                    if line and not line.startswith("rsync:") and not line.startswith("  "):
+                        tail = line
+                    elif line.startswith("rsync:"):
+                        tail = line
+                if proc.returncode == 255:
+                    kind, hint = _classify_ssh_error(proc.stderr)
+                    err = f"连接对端失败（255）：{tail[:120] if tail else hint}"
+                    log_line(task_id, f"  诊断：{hint}")
+                else:
+                    err = f"rsync 退出码 {proc.returncode}" + (f"：{tail[:120]}" if tail else "")
                 log_line(task_id, f"  这一步失败，退出码 {proc.returncode}，后续步骤跳过")
                 break
             if f1:
@@ -575,6 +675,7 @@ def snapshot():
         "status": state,
         "notify": cfg.get("notify", {}),
         "ui_browse": bool(cfg.get("ui_browse", True)),
+        "ui_diag": bool(cfg.get("ui_diag", True)),
         "data_dir": str(DATA_DIR),
     }
 
@@ -635,6 +736,14 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 return self.send_json({"ok": False, "error": str(e)})
 
+        if p == "/api/diagnose":
+            qs = self.path.split("?", 1)[1] if "?" in self.path else ""
+            m = re.search(r"task=([^&]+)", qs)
+            try:
+                return self.send_json(diagnose_task(urllib.parse.unquote(m.group(1)) if m else ""))
+            except Exception as e:
+                return self.send_json({"ok": False, "error": str(e), "steps": []})
+
         if p == "/api/logs":
             qs = self.path.split("?", 1)[1] if "?" in self.path else ""
             tid = re.search(r"task=([^&]+)", qs)
@@ -673,6 +782,17 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json({"ok": True, "nodes": discover(int(d.get("web_port") or WEB_PORT))})
             except Exception as e:
                 return self.send_json({"ok": False, "error": str(e)})
+
+        if p == "/api/diagnose":
+            qs = self.path.split("?", 1)[1] if "?" in self.path else ""
+            m = re.search(r"task=([^&]+)", qs)
+            try:
+                return self.send_json(diagnose_task(urllib.parse.unquote(m.group(1)) if m else ""))
+            except Exception as e:
+                return self.send_json({"ok": False, "error": str(e), "steps": []})
+
+        if p == "/api/peers/forget_host":
+            return self.send_json(forget_host(d.get("id", "")))
 
         if p == "/api/peers/delete":
             with cfg_lock:
@@ -757,6 +877,8 @@ class Handler(BaseHTTPRequestHandler):
                             pass
                 if "ui_browse" in d:
                     cfg["ui_browse"] = bool(d["ui_browse"])
+                if "ui_diag" in d:
+                    cfg["ui_diag"] = bool(d["ui_diag"])
                 if d.get("new_pair_code"):
                     cfg["pair_code"] = "".join(secrets.choice("0123456789") for _ in range(6))
                 save_config()
