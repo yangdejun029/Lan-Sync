@@ -20,7 +20,7 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-APP_VERSION = "2.6.1"
+APP_VERSION = "2.6.2"
 CONFIG_DIR = Path(os.environ.get("CONFIG_DIR", "/config"))
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
 SSH_DIR = Path(os.environ.get("SSH_DIR", "/ssh"))
@@ -393,6 +393,51 @@ def diagnose_task(task_id):
     return {"ok": all(x["ok"] for x in steps), "steps": steps}
 
 
+def _mount_points():
+    pts = {}
+    try:
+        for line in open("/proc/self/mountinfo", encoding="utf-8", errors="ignore"):
+            parts = line.split()
+            if len(parts) > 4:
+                pts[parts[4]] = parts[3]
+    except Exception:
+        pass
+    return pts
+
+
+def selfcheck():
+    mp = _mount_points()
+    items = []
+
+    def add(name, ok, detail, fix=""):
+        items.append({"name": name, "ok": bool(ok), "detail": str(detail), "fix": fix})
+
+    for path, why in (
+        (CONFIG_DIR, "任务、配对记录、设置都存在这里，没挂载的话容器一重启就全没了"),
+        (SSH_DIR, "密钥和主机指纹存在这里，没挂载的话每次重启对方都要重新信任本机"),
+        (DATA_DIR, "同步数据目录"),
+    ):
+        mounted = str(path) in mp
+        add(f"{path} 已挂载到宿主机", mounted,
+            f"宿主路径 {mp.get(str(path))}" if mounted else "容器内部路径，重启后数据会丢",
+            "在 compose 的 volumes 里补上映射后 docker compose up -d")
+
+    try:
+        n = len([l for l in AUTH_KEYS.read_text("utf-8").splitlines() if l.strip()]) if AUTH_KEYS.exists() else 0
+        home_n = len([l for l in (SSH_HOME / "authorized_keys").read_text("utf-8").splitlines() if l.strip()]) \
+            if (SSH_HOME / "authorized_keys").exists() else 0
+        add("已配对进来的设备数", True, f"{n} 台可以推数据到本机")
+        add("公钥已即时生效", n == home_n, f"配置里 {n} 个 / 运行中 sshd 读到 {home_n} 个",
+            "点「刷新已配对公钥」")
+    except Exception as e:
+        add("公钥状态", False, str(e))
+
+    add("接收端（sshd）运行中", sshd_running(), "对方可以直接连进来" if sshd_running() else "接收端没起来",
+        "看容器日志，或执行 docker compose restart")
+    return {"ok": all(x["ok"] for x in items), "items": items, "version": APP_VERSION,
+            "node_name": cfg.get("node_name", "")}
+
+
 def forget_host(peer_id):
     with cfg_lock:
         peer = next((p for p in cfg.get("peers", []) if p["id"] == peer_id), None)
@@ -621,7 +666,12 @@ def pair_with(host, code, web_port=WEB_PORT):
         cfg["peers"] = [p for p in cfg["peers"] if p["host"] != host]
         cfg["peers"].append(peer)
         save_config()
-    log_line("system", f"已与 {peer['name']}（{host}）配对")
+    peer["online"] = peer_online(peer)
+    log_line("system", f"已与 {peer['name']}（{host}）配对"
+                       + ("，连接正常" if peer["online"] else
+                          "，但登录还被拒：对方需要重启容器或刷新已配对公钥（对方是 2.6.0 及更早版本时会出现）"))
+    with cfg_lock:
+        save_config()
     return peer
 
 
@@ -823,6 +873,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(diagnose_task(urllib.parse.unquote(m.group(1)) if m else ""))
             except Exception as e:
                 return self.send_json({"ok": False, "error": str(e), "steps": []})
+
+        if p == "/api/selfcheck":
+            try:
+                return self.send_json(selfcheck())
+            except Exception as e:
+                return self.send_json({"ok": False, "items": [], "error": str(e)})
 
         if p == "/api/keys/apply":
             ok = apply_authorized_keys()

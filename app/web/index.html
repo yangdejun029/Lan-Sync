@@ -148,6 +148,8 @@
     <div class="card">
       <h3>已配对的设备</h3>
       <div id="peerList2"></div>
+      <h3 style="margin-top:22px">允许推数据到本机的设备 <span class="pill gray" id="incomingCount">0</span></h3>
+      <div id="incomingList"></div>
     </div>
   </section>
 
@@ -177,6 +179,14 @@
         <button class="btn primary" onclick="saveSettings()">保存</button>
         <button class="btn" onclick="regenCode()">重新生成配对码</button>
       </div>
+    </div>
+    <div class="card">
+      <h3>运行环境自检</h3>
+      <div id="selfcheckBody"><div class="empty">检查中…</div></div>
+      <div class="row" style="margin-top:10px">
+        <button class="btn" onclick="loadSelfcheck()">重新检查</button>
+      </div>
+      <div class="hint">主要看三个目录有没有真的挂到宿主机上——没挂的话容器一重建，配对记录和任务就没了。</div>
     </div>
     <div class="card">
       <h3>界面偏好</h3>
@@ -346,6 +356,16 @@ async function refresh(){
       <div class="s">${esc(p.host)} · ssh ${p.port}</div>
     </div>`).join('') : '<div class="empty">还没有配对任何设备</div>';
   $('peerList').innerHTML = peerHtml;
+  const inc = S.incoming || [];
+  $('incomingCount').textContent = inc.length;
+  $('incomingList').innerHTML = inc.length ? inc.map(i=>`
+    <div class="item">
+      <div class="t">${esc(i.name)}
+        <span class="badge ok">已接受</span>
+        <span class="hint" style="margin-left:auto">${fmtTime(i.at)}</span></div>
+      <div class="s">这台设备可以把数据推到本机；在本机建「拉取」任务或让对方建「推送」任务都能用。</div>
+    </div>`).join('') : '<div class="empty">还没有设备配对进来</div>';
+
   $('peerList2').innerHTML = peers.length ? peers.map(p=>`
     <div class="item">
       <div class="t"><span class="dot ${p.online?'on':''}"></span>${esc(p.name)}
@@ -427,6 +447,27 @@ function dirLabel(t){
   if (d === 'pull') return '拉取 · 只增不删';
   if (d === 'both') return '双向合并';
   return t.delete ? '推送 · 镜像删除' : '推送 · 只增不删';
+}
+
+/* ---------- 环境自检 ---------- */
+async function loadSelfcheck(){
+  const body = $('selfcheckBody');
+  if (!body) return;
+  body.innerHTML = '<div class="empty">检查中…</div>';
+  const r = await api('/api/selfcheck', {});
+  if (!r.items || !r.items.length){
+    body.innerHTML = `<div class="empty">${esc(r.error||'检查失败')}</div>`;
+    return;
+  }
+  body.innerHTML = r.items.map(x=>`
+    <div style="display:flex;gap:10px;padding:9px 0;border-bottom:1px solid var(--line)">
+      <span style="flex:0 0 18px">${x.ok?'✅':'❌'}</span>
+      <div style="flex:1">
+        <div>${esc(x.name)}</div>
+        <div class="hint" style="margin:2px 0 0">${esc(x.detail)}</div>
+        ${(!x.ok && x.fix) ? `<div class="hint" style="margin:2px 0 0;color:var(--red)">${esc(x.fix)}</div>` : ''}
+      </div>
+    </div>`).join('');
 }
 
 /* ---------- 连接诊断 ---------- */
@@ -603,14 +644,20 @@ async function pairFromScan(ip, port, key){
   if (!code) return toast('先填对方配对码');
   const r = await api('/api/pair', {host: ip, web_port: port, code});
   if (!r.ok) return toast(r.error || '配对失败');
-  toast('配对成功'); refresh();
+  if (r.peer && r.peer.online === false)
+    toast('配对成功，但登录被拒：对方需要重启容器或点「刷新已配对公钥」');
+  else toast('配对成功');
+  refresh();
 }
 async function pairManual(){
   const host = $('pairIp').value.trim(), code = $('pairCode').value.trim();
   if (!host || !code) return toast('IP 和配对码都要填');
   const r = await api('/api/pair', {host, web_port: parseInt($('pairPort').value||'18089',10), code});
   if (!r.ok) return toast(r.error || '配对失败');
-  toast('配对成功'); $('pairIp').value=''; $('pairCode').value=''; refresh();
+  if (r.peer && r.peer.online === false)
+    toast('配对成功，但登录被拒：对方需要重启容器或点「刷新已配对公钥」');
+  else toast('配对成功');
+  $('pairIp').value=''; $('pairCode').value=''; refresh();
 }
 async function delPeer(id){
   if (!confirm('解除配对？相关任务会被一起删除。')) return;
@@ -652,6 +699,7 @@ async function loadLogs(){
 /* ---------- 导航 ---------- */
 const TABS = ['overview','tasks','pair','logs','settings'];
 function showTab(name){
+  if (name === 'settings') setTimeout(loadSelfcheck, 60);
   if (!TABS.includes(name)) name = 'overview';
   document.querySelectorAll('nav button').forEach(x=>x.classList.toggle('on', x.dataset.tab===name));
   TABS.forEach(t=>{ $('tab-'+t).hidden = (t!==name); });
