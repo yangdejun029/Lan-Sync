@@ -3,7 +3,7 @@
 set -uo pipefail
 
 SSH_PORT="${SSH_PORT:-19722}"
-SYNC_USER="${SYNC_USER:-sync}"
+SYNC_USER="${SYNC_USER:-lansync}"
 PUID="${PUID:-1000}"
 PGID="${PGID:-1000}"
 SSHD_CONF=/etc/ssh/sshd_config.lansync
@@ -15,6 +15,17 @@ if ! grep -q "^${SYNC_USER}:" /etc/group; then
 fi
 if ! grep -q "^${SYNC_USER}:" /etc/passwd; then
     adduser -D -u "$PUID" -G "$SYNC_USER" -s /bin/sh -h "/home/$SYNC_USER" "$SYNC_USER" 2>/dev/null || true
+fi
+
+# 如果这个名字已经被基础镜像里的系统账号占了（家目录 /sbin、shell /bin/sync、密码锁定），
+# sshd 会判定 account is locked 直接拒绝登录，这里当场改造
+if grep -q "^${SYNC_USER}:" /etc/passwd; then
+    CUR_HOME=$(awk -F: -v u="$SYNC_USER" '$1==u{print $6}' /etc/passwd)
+    CUR_SHELL=$(awk -F: -v u="$SYNC_USER" '$1==u{print $7}' /etc/passwd)
+    if [ "$CUR_HOME" != "/home/$SYNC_USER" ] || [ "$CUR_SHELL" != "/bin/sh" ]; then
+        log "检测到账号 $SYNC_USER 是系统自带账号（家目录 $CUR_HOME / shell $CUR_SHELL），改造成同步专用账号"
+        awk -F: -v u="$SYNC_USER" -v h="/home/$SYNC_USER" 'BEGIN{OFS=":"} $1==u{$2="x";$6=h;$7="/bin/sh"} {print}'             /etc/passwd > /etc/passwd.lansync && mv /etc/passwd.lansync /etc/passwd
+    fi
 fi
 
 mkdir -p "/home/$SYNC_USER/.ssh" /ssh/host_keys /run/sshd

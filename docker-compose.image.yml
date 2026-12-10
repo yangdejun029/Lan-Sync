@@ -10,7 +10,7 @@ services:
     environment:
       WEB_PORT: "18089"
       SSH_PORT: "19722"
-      SYNC_USER: sync
+      SYNC_USER: lansync
       PUID: "${PUID:-1000}"
       PGID: "${PGID:-1000}"
       TZ: "${TZ:-Asia/Shanghai}"

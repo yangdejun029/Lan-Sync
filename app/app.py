@@ -20,7 +20,7 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-APP_VERSION = "2.7.1"
+APP_VERSION = "2.8.0"
 CONFIG_DIR = Path(os.environ.get("CONFIG_DIR", "/config"))
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
 SSH_DIR = Path(os.environ.get("SSH_DIR", "/ssh"))
@@ -28,7 +28,7 @@ WEB_PORT = int(os.environ.get("WEB_PORT", "18089"))
 WEB_ROOT = Path(os.environ.get("WEB_ROOT", "/app/web"))
 SSHD_CTL = os.environ.get("SSHD_CTL", "/opt/lansync/sshd-ctl.sh")
 SSH_PORT = int(os.environ.get("SSH_PORT", "19722"))
-SYNC_USER = os.environ.get("SYNC_USER", "sync")
+SYNC_USER = os.environ.get("SYNC_USER", "lansync")
 CONFIG_FILE = CONFIG_DIR / "config.json"
 KEYS_DIR = SSH_DIR / "keys"
 KEY_FILE = KEYS_DIR / "id_ed25519"
@@ -562,11 +562,17 @@ def ssh_health():
     try:
         pw = [l for l in open("/etc/passwd", encoding="utf-8").read().splitlines()
               if l.startswith(SYNC_USER + ":")]
-        home_field = pw[0].split(":")[5] if pw else ""
-        add("系统里的账号家目录", home_field == str(home), f"{SYNC_USER} 的家目录 = {home_field or '没找到该账号'}",
-            "点「自动修复对端」")
+        fields = pw[0].split(":") if pw else []
+        home_field = fields[5] if len(fields) > 5 else ""
+        pwd_field = fields[1] if len(fields) > 1 else ""
+        shell = fields[6] if len(fields) > 6 else ""
+        locked = pwd_field.startswith("!") or pwd_field.startswith("*")
+        ok = home_field == str(home) and not locked and shell in ("/bin/sh", "/bin/bash")
+        detail = (f"{SYNC_USER} 家目录 = {home_field or '没找到账号'} · shell = {shell or '?'}"
+                  + (" · 账号被锁定" if locked else ""))
+        add("同步账号可用于登录", ok, detail, "点「自动修复对端」")
     except Exception as e:
-        add("系统里的账号家目录", False, str(e))
+        add("同步账号可用于登录", False, str(e))
 
     try:
         ps = subprocess.run(["pgrep", "-af", "sshd"], capture_output=True, text=True, timeout=8).stdout
@@ -591,15 +597,16 @@ def ssh_health():
             tail = [x.strip() for x in log.read_text("utf-8", "ignore").splitlines()[-40:] if x.strip()]
             add("sshd 最近日志", True, " / ".join(x[:90] for x in tail[-3:]) or "（空）")
         else:
-            add("sshd 日志文件", False, "没有 /tmp/tb/b/sshd.log", "点「自动修复对端」")
+            add("sshd 日志文件", False, f"没有 {log}", "点「自动修复对端」")
     except Exception:
         pass
     return {"ok": all(x["ok"] for x in items), "items": items, "log": tail}
 
 
 def ssh_health_fix():
-    """权限/属主不对就掰回来，再重启一次 sshd。"""
+    """权限/属主不对就掰回来，账号被占用或锁定也一并修，再重启 sshd。"""
     home = SSH_HOME.parent
+    ensure_sync_account()
     try:
         import shutil as _sh
         for path in (home, SSH_HOME, SSH_HOME / "authorized_keys"):
@@ -881,6 +888,83 @@ def pair_with(host, code, web_port=WEB_PORT):
 
 
 SSH_HOME = Path(os.environ.get("SSH_HOME", f"/home/{SYNC_USER}/.ssh"))
+
+
+def ensure_sync_account():
+    """同步账号必须是"能用密钥登录"的普通账号。
+
+    基础镜像里自带一个 sync 系统账号（家目录 /sbin、密码锁定），
+    sshd 会直接判定 "account is locked" / "invalid user" 拒绝登录，
+    所以这里把被占用的同名账号改造成正常账号。
+    """
+    import pwd
+    actions = []
+    want_home = str(SSH_HOME.parent)
+    try:
+        rec = pwd.getpwnam(SYNC_USER)
+    except KeyError:
+        return actions
+    path = Path(os.environ.get("PASSWD_FILE", "/etc/passwd"))
+    try:
+        lines = path.read_text("utf-8").splitlines()
+    except Exception:
+        return actions
+    changed = False
+    for i, line in enumerate(lines):
+        f = line.split(":")
+        if not f or f[0] != SYNC_USER or len(f) < 7:
+            continue
+        if f[5] != want_home:
+            actions.append(f"家目录 {f[5]} → {want_home}")
+            f[5] = want_home
+            changed = True
+        if f[6] not in ("/bin/sh", "/bin/bash"):
+            actions.append(f"登录 shell {f[6]} → /bin/sh")
+            f[6] = "/bin/sh"
+            changed = True
+        if f[1].startswith("!") or f[1].startswith("*"):
+            actions.append("解锁账号（原密码字段被标记为锁定）")
+            f[1] = "x"
+            changed = True
+        if changed:
+            lines[i] = ":".join(f)
+        break
+    if changed:
+        try:
+            tmp = path.with_suffix(".lansync")
+            tmp.write_text("\n".join(lines) + "\n", "utf-8")
+            tmp.replace(path)
+        except Exception as e:
+            log_line("system", f"改写 /etc/passwd 失败：{e}")
+            return actions
+    # /etc/shadow 里如果也被标成锁定，一并解开（密码登录本来就关着，不影响安全）
+    spath = Path(os.environ.get("SHADOW_FILE", "/etc/shadow"))
+    try:
+        if spath.exists():
+            slines = spath.read_text("utf-8", "ignore").splitlines()
+            s_changed = False
+            for i, line in enumerate(slines):
+                f = line.split(":")
+                if f and f[0] == SYNC_USER and len(f) > 1 and (f[1].startswith("!") or f[1] == "*"):
+                    f[1] = "x"
+                    slines[i] = ":".join(f)
+                    s_changed = True
+                    actions.append("解锁 /etc/shadow 里的账号")
+                    break
+            if s_changed:
+                spath.write_text("\n".join(slines) + "\n", "utf-8")
+    except Exception:
+        pass
+    try:
+        SSH_HOME.parent.mkdir(parents=True, exist_ok=True)
+        import shutil as _sh
+        _sh.chown(SSH_HOME.parent, user=SYNC_USER)
+        os.chmod(SSH_HOME.parent, 0o755)
+    except Exception:
+        pass
+    if actions:
+        log_line("system", f"已修正同步账号 {SYNC_USER}：" + "；".join(actions))
+    return actions
 
 
 def key_fingerprint(line):
@@ -1254,6 +1338,7 @@ def main():
     ensure_keypair()
     KNOWN_HOSTS.parent.mkdir(parents=True, exist_ok=True)
     KNOWN_HOSTS.touch()
+    ensure_sync_account()
     apply_authorized_keys()
     threading.Thread(target=scheduler_loop, daemon=True).start()
     threading.Thread(target=monitor_loop, daemon=True).start()

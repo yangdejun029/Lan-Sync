@@ -143,6 +143,17 @@ volumes:
 
 不匹配时弹窗下面会出现一个输入框，填上对方「概览」页的 6 位配对码，点「重新推送公钥」，它会一次做完三件事：把本机公钥推给对端、让对端立即生效、回头复测 SSH 登录。成功就直接能同步了，不需要重启任何容器。
 
+## 一直 Permission denied，日志里是 account is locked
+
+这是 2.8.0 之前踩过的坑：早期版本默认账号名用了 `sync`，而 Alpine 基础镜像里本来就有个叫 `sync` 的系统账号（家目录 `/sbin`、shell `/bin/sync`、密码锁定）。初始化脚本看到账号已存在就跳过了创建，于是 sshd 认为登录的是那个系统账号，直接拒绝：
+
+```
+User sync not allowed because account is locked
+Connection closed by invalid user sync
+```
+
+2.8.0 起：默认账号改成 `lansync`；如果你的 compose 里还写着 `SYNC_USER: sync`，程序也会在启动时把那个账号**改造成正常账号**（家目录、shell、解锁），点「自动修复对端」同样能修。
+
 ## 公钥一致还是登不进去
 
 这种情况基本只剩两种可能，诊断会自己指出来（2.7.1 起）：
@@ -175,7 +186,7 @@ volumes:
 | --- | --- | --- |
 | `WEB_PORT` | `18089` | 控制台端口 |
 | `SSH_PORT` | `19722` | 接收端端口，被占用时改这里 |
-| `SYNC_USER` | `sync` | 同步专用账号，只能密钥登录 |
+| `SYNC_USER` | `lansync` | 同步专用账号，只能密钥登录。**别改成 `sync`**：Alpine 镜像自带同名系统账号（家目录 `/sbin`、账号锁定），sshd 会直接判 `account is locked` 拒绝登录 |
 | `PUID` / `PGID` | `1000` | 落盘文件属主，与宿主机用户一致 |
 | `TZ` | `Asia/Shanghai` | 时区，影响日志时间 |
 | `BROWSE_ROOTS` | `/data` | 目录浏览器能看的位置，多个用空格分开 |

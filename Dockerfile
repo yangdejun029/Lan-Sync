@@ -22,7 +22,7 @@ RUN chmod +x /opt/lansync/*.sh
 
 ENV WEB_PORT=18089 \
     SSH_PORT=19722 \
-    SYNC_USER=sync \
+    SYNC_USER=lansync \
     PUID=1000 \
     PGID=1000 \
     TZ=Asia/Shanghai
