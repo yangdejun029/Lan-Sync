@@ -13,12 +13,13 @@ import subprocess
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-APP_VERSION = "2.4.0"
+APP_VERSION = "2.5.0"
 CONFIG_DIR = Path(os.environ.get("CONFIG_DIR", "/config"))
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
 SSH_DIR = Path(os.environ.get("SSH_DIR", "/ssh"))
@@ -54,6 +55,7 @@ def default_config():
         "incoming": [],
         "notify": {"enabled": False, "webhook": "", "on": "fail",
                    "offline_enabled": False, "offline_hours": 24},
+        "ui_browse": True,
     }
 
 
@@ -135,6 +137,64 @@ def log_line(task_id, text):
             f.write("\n".join(f"[{stamp}] {l}" for l in str(text).rstrip().splitlines()) + "\n")
     except Exception:
         pass
+
+
+# ---------------------------------------------------------------- 目录浏览
+def _browse_roots():
+    raw = os.environ.get("BROWSE_ROOTS") or str(DATA_DIR)
+    roots = []
+    for item in raw.split():
+        try:
+            roots.append(Path(item).resolve())
+        except Exception:
+            pass
+    return roots or [Path("/data")]
+
+
+def browse_path(raw):
+    roots = _browse_roots()
+    target = Path(raw).resolve() if raw else roots[0]
+    if not any(target == r or r in target.parents for r in roots):
+        raise PermissionError("只能浏览挂载进容器的目录：" + "、".join(str(r) for r in roots))
+    if not target.is_dir():
+        raise FileNotFoundError(f"目录不存在：{target}")
+    return target
+
+
+def browse_list(raw):
+    d = browse_path(raw)
+    root = next(r for r in _browse_roots() if d == r or r in d.parents)
+    dirs = []
+    try:
+        for child in sorted(d.iterdir(), key=lambda x: x.name.lower()):
+            if not child.is_dir() or child.name.startswith("."):
+                continue
+            try:
+                n = sum(1 for _ in child.iterdir())
+            except Exception:
+                n = -1
+            dirs.append({"name": child.name, "path": str(child), "items": n,
+                         "mtime": child.stat().st_mtime})
+    except PermissionError:
+        raise PermissionError("没有权限读取这个目录")
+    return {
+        "ok": True,
+        "path": str(d),
+        "root": str(root),
+        "parent": str(d.parent) if d != root else "",
+        "writable": os.access(d, os.W_OK),
+        "dirs": dirs,
+    }
+
+
+def browse_mkdir(raw, name):
+    name = (name or "").strip().strip("/")
+    if not name or name in (".", "..") or "/" in name or "\\" in name:
+        raise ValueError("文件夹名不合法")
+    base = browse_path(raw)
+    new = base / name
+    new.mkdir(parents=False, exist_ok=True)
+    return {"ok": True, "path": str(new)}
 
 
 # ---------------------------------------------------------------- 通知
@@ -514,6 +574,7 @@ def snapshot():
         "incoming": cfg.get("incoming", []),
         "status": state,
         "notify": cfg.get("notify", {}),
+        "ui_browse": bool(cfg.get("ui_browse", True)),
         "data_dir": str(DATA_DIR),
     }
 
@@ -565,6 +626,15 @@ class Handler(BaseHTTPRequestHandler):
             })
         if p == "/api/state":
             return self.send_json(snapshot())
+        if p == "/api/browse":
+            qs = self.path.split("?", 1)[1] if "?" in self.path else ""
+            m = re.search(r"path=([^&]*)", qs)
+            raw = urllib.parse.unquote(m.group(1)) if m else ""
+            try:
+                return self.send_json(browse_list(raw))
+            except Exception as e:
+                return self.send_json({"ok": False, "error": str(e)})
+
         if p == "/api/logs":
             qs = self.path.split("?", 1)[1] if "?" in self.path else ""
             tid = re.search(r"task=([^&]+)", qs)
@@ -685,10 +755,18 @@ class Handler(BaseHTTPRequestHandler):
                             n["offline_hours"] = max(1, min(720, int(nn["offline_hours"] or 24)))
                         except Exception:
                             pass
+                if "ui_browse" in d:
+                    cfg["ui_browse"] = bool(d["ui_browse"])
                 if d.get("new_pair_code"):
                     cfg["pair_code"] = "".join(secrets.choice("0123456789") for _ in range(6))
                 save_config()
             return self.send_json({"ok": True, "state": snapshot()})
+
+        if p == "/api/browse/mkdir":
+            try:
+                return self.send_json(browse_mkdir(d.get("path", ""), d.get("name", "")))
+            except Exception as e:
+                return self.send_json({"ok": False, "error": str(e)})
 
         if p == "/api/notify/test":
             ok = send_notify(f"🔔 lan-sync 测试消息\n设备：{cfg['node_name']}\n收到说明通知配置可用。")

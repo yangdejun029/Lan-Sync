@@ -179,6 +179,11 @@
       </div>
     </div>
     <div class="card">
+      <h3>界面偏好</h3>
+      <div class="switch"><input type="checkbox" id="setBrowse"><label for="setBrowse">任务里显示「浏览」按钮（图形化选目录，不用手打路径）</label></div>
+      <div class="hint">纯界面辅助，不发网络请求、不改任何数据；关掉后只能手动输入路径。</div>
+    </div>
+    <div class="card">
       <h3>同步通知</h3>
       <div class="switch" style="margin-bottom:14px">
         <input type="checkbox" id="setNotify"><label for="setNotify">开启同步结果通知（飞书群机器人 / 通用 Webhook）</label>
@@ -221,7 +226,10 @@
   <div class="modal">
     <h3 id="mTitle">新建同步任务</h3>
     <label class="field"><span>任务名</span><input id="fName" placeholder="例如：照片备份"></label>
-    <label class="field"><span>本机目录（容器内路径，默认挂载点 /data）</span><input id="fSrc" placeholder="/data/photos"></label>
+    <label class="field"><span>本机目录（容器内路径，默认挂载点 /data）</span>
+      <div class="row" style="gap:8px"><input id="fSrc" placeholder="/data/photos" style="flex:1">
+        <button class="btn browseBtn" onclick="openPicker('fSrc')" style="white-space:nowrap">浏览</button></div>
+    </label>
     <label class="field"><span>同步方向</span>
       <select id="fDir" onchange="onDirChange()">
         <option value="push">推送：本机 → 对方（备份过去）</option>
@@ -231,7 +239,11 @@
     </label>
     <div class="hint" id="dirHint" style="margin:-6px 0 12px"></div>
     <label class="field"><span>目标设备</span><select id="fPeer"></select></label>
-    <label class="field"><span>对方目录（留空则与源目录相同）</span><input id="fDst" placeholder="/data/photos"></label>
+    <label class="field"><span>对方目录（留空则与源目录相同）</span>
+      <div class="row" style="gap:8px"><input id="fDst" placeholder="/data/photos" style="flex:1">
+        <button class="btn browseBtn" onclick="openPicker('fDst')" style="white-space:nowrap">浏览</button></div>
+      <div class="hint" style="margin-top:6px">这里浏览的是本机目录；对方路径按名字对应，一般填与上面一致的路径。</div>
+    </label>
     <label class="field"><span>检查间隔（秒）</span><input id="fInt" value="300"></label>
     <label class="field"><span>排除规则（空格分隔）</span><input id="fExc" placeholder=".DS_Store @eaDir ._*"></label>
     <label class="field"><span>限速 KB/s（留空不限）</span><input id="fBw" placeholder=""></label>
@@ -242,6 +254,26 @@
     <div class="row" style="justify-content:flex-end">
       <button class="btn" onclick="closeModal()">取消</button>
       <button class="btn primary" onclick="saveTask()">保存</button>
+    </div>
+  </div>
+</div>
+
+<div class="mask" id="picker">
+  <div class="modal">
+    <h3>选择目录</h3>
+    <div class="row" style="margin-bottom:10px;gap:8px">
+      <button class="btn" onclick="pkUp()" id="pkUpBtn">↑ 上一级</button>
+      <div class="mono" id="pkPath" style="flex:1">/data</div>
+      <button class="btn" onclick="pkReload()">刷新</button>
+    </div>
+    <div id="pkList" style="max-height:300px;overflow:auto;border:1px solid var(--line);border-radius:10px"></div>
+    <div class="row" style="margin-top:12px;gap:8px">
+      <input id="pkNew" placeholder="新建子文件夹名（可选）" style="flex:1">
+      <button class="btn" onclick="pkMkdir()">新建</button>
+    </div>
+    <div class="row" style="justify-content:flex-end;margin-top:16px">
+      <button class="btn" onclick="pkClose()">取消</button>
+      <button class="btn primary" onclick="pkPick()">使用这个目录</button>
     </div>
   </div>
 </div>
@@ -283,6 +315,8 @@ async function refresh(){
   $('setNotify').checked = !!nf.enabled;
   $('setNotifyOn').value = nf.on || 'fail';
   $('setOffline').checked = !!nf.offline_enabled;
+  $('setBrowse').checked = S.ui_browse !== false;
+  document.querySelectorAll('.browseBtn').forEach(b=>{ b.style.display = (S.ui_browse === false) ? 'none' : ''; });
   if (document.activeElement !== $('setOfflineHours')) $('setOfflineHours').value = nf.offline_hours || 24;
 
   const peers = S.peers || [];
@@ -375,11 +409,66 @@ function dirLabel(t){
   return t.delete ? '推送 · 镜像删除' : '推送 · 只增不删';
 }
 
+/* ---------- 目录选择器 ---------- */
+let pkField = null, pkCurrent = '/data';
+
+function openPicker(field){
+  pkField = field;
+  $('picker').classList.add('on');
+  loadBrowse($(field).value.trim());
+}
+function pkClose(){ $('picker').classList.remove('on'); }
+function pkReload(){ loadBrowse(pkCurrent); }
+function pkUp(){
+  const parts = pkCurrent.split('/').filter(Boolean);
+  if (parts.length <= 1) return;
+  parts.pop();
+  loadBrowse('/' + parts.join('/'));
+}
+function pkPick(){
+  if (pkField) $(pkField).value = pkCurrent;
+  pkClose();
+  toast('已选择 ' + pkCurrent);
+}
+async function loadBrowse(path){
+  $('pkList').innerHTML = '<div class="empty">读取中…</div>';
+  const r = await api('/api/browse' + (path ? '?path=' + encodeURIComponent(path) : ''));
+  if (!r.ok){
+    if (path){ toast(r.error || '读取失败'); return loadBrowse(''); }
+    $('pkList').innerHTML = `<div class="empty">${esc(r.error || '读取失败')}</div>`;
+    return;
+  }
+  pkCurrent = r.path;
+  $('pkPath').textContent = r.path;
+  $('pkUpBtn').disabled = !r.parent;
+  if (!r.dirs.length){
+    $('pkList').innerHTML = '<div class="empty">这里还没有子文件夹，可以直接用当前目录，或在下面新建</div>';
+    return;
+  }
+  $('pkList').innerHTML = r.dirs.map(d => `
+    <div class="pkrow" onclick="loadBrowse('${esc(d.path)}')"
+         style="padding:11px 14px;border-bottom:1px solid var(--line);cursor:pointer;display:flex;gap:10px;align-items:center"
+         onmouseover="this.style.background='#f6f9ff'" onmouseout="this.style.background=''">
+      <span style="font-size:15px">📁</span>
+      <span style="flex:1">${esc(d.name)}</span>
+      <span class="hint" style="margin:0">${d.items >= 0 ? d.items + ' 项' : '无权读取'}</span>
+    </div>`).join('');
+}
+async function pkMkdir(){
+  const name = $('pkNew').value.trim();
+  if (!name) return toast('先填文件夹名');
+  const r = await api('/api/browse/mkdir', {path: pkCurrent, name});
+  if (!r.ok) return toast(r.error || '创建失败');
+  $('pkNew').value = '';
+  toast('已创建'); loadBrowse(pkCurrent);
+}
+
 function onKeepChange(){
   $('fKeepDaysWrap').style.display = $('fKeep').checked ? 'block' : 'none';
 }
 
 async function saveNotify(){
+  await api('/api/settings', {ui_browse: $('setBrowse').checked});
   const r = await api('/api/settings', {notify: {
     enabled: $('setNotify').checked, webhook: $('setHook').value.trim(), on: $('setNotifyOn').value,
     offline_enabled: $('setOffline').checked, offline_hours: parseInt($('setOfflineHours').value || '24', 10)
@@ -510,6 +599,7 @@ document.querySelectorAll('nav button').forEach(b=>{ b.onclick = ()=>showTab(b.d
 window.addEventListener('hashchange', ()=>showTab(location.hash.slice(1)));
 showTab(location.hash.slice(1) || 'overview');
 $('mask').onclick = e => { if (e.target === $('mask')) closeModal(); };
+$('picker').onclick = e => { if (e.target === $('picker')) pkClose(); };
 
 refresh();
 setInterval(()=>{ if(!document.hidden) refresh(); }, 3000);
