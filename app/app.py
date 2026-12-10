@@ -21,7 +21,7 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-APP_VERSION = "2.14.1"
+APP_VERSION = "2.15.0"
 CONFIG_DIR = Path(os.environ.get("CONFIG_DIR", "/config"))
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
 SSH_DIR = Path(os.environ.get("SSH_DIR", "/ssh"))
@@ -59,7 +59,8 @@ def default_config():
         "incoming": [],
         "notify": {"enabled": False, "webhook": "", "on": "fail",
                    "channels": [], "offline_enabled": False, "offline_hours": 24,
-                   "done_enabled": False, "done_idle_min": 3},
+                   "done_enabled": False, "done_idle_min": 3,
+                   "on_start": False, "skip_empty": True},
         "auth": {"enabled": False, "user": "admin", "salt": "", "hash": "", "sessions": {}},
         "startup_sync": False,
         "startup_delay": 15,
@@ -927,8 +928,18 @@ def run_task(task_id, manual=False):
         return {"ok": False, "error": "这一轮还没跑完"}
 
     running[task_id] = True
+    # 一开跑就上发条：done_loop 靠轮询会漏掉跑得很快的任务
+    if not done_state["armed"]:
+        done_state["armed"] = True
+        done_state["since"] = time.time()
+    done_state["last_running"] = time.time()
     status = task_status.setdefault(task_id, {})
     status.update({"state": "running", "started": time.time()})
+    _n = cfg.get("notify") or {}
+    if _n.get("enabled") and _n.get("on_start"):
+        send_notify(f"🔄 开始同步\n设备：{cfg['node_name']}\n任务：{task.get('name')}\n"
+                    f"路径：{task['src']} ↔ {peer['name']}:{task.get('dst') or task['src']}\n"
+                    f"时间：{time.strftime('%Y-%m-%d %H:%M')}")
     try:
         direction = task.get("direction", "push")
         if not Path(task["src"]).is_dir():
@@ -1027,7 +1038,10 @@ def run_task(task_id, manual=False):
 
         # 通知：失败必发；成功按设置（all = 成功也发）
         n = cfg.get("notify") or {}
-        if n.get("enabled") and (not ok or n.get("on") == "all"):
+        empty_round = (total_files == 0 and str(total_size) in ("0", "0 bytes", "0.00"))
+        if empty_round and n.get("skip_empty", True) and ok:
+            log_line(task_id, "本轮没有文件变化，按设置不发通知")
+        elif n.get("enabled") and (not ok or n.get("on") == "all"):
             head = "✅ 同步成功" if ok else "❌ 同步失败"
             body = (f"{head}\n设备：{cfg['node_name']}\n任务：{task.get('name')}\n"
                     f"路径：{task['src']} ↔ {peer['name']}:{task.get('dst') or task['src']}\n"
@@ -1143,6 +1157,11 @@ def done_loop():
                     if tasks and (cfg.get("notify") or {}).get("enabled"):
                         files = sum(int(t.get("last_files") or 0) for t in tasks)
                         bad = [t for t in tasks if t.get("last_result") == "error"]
+                        if files == 0 and not bad and n.get("skip_empty", True):
+                            log_line("system", "本轮没有文件变化，不发「可以关机」提醒")
+                            done_state["armed"] = False
+                            time.sleep(10)
+                            continue
                         lines = [f"{'⚠️ 有任务失败，先看一眼' if bad else '✅ 同步完成，可以关机带走了'}",
                                  f"设备：{cfg['node_name']}",
                                  f"{len(tasks)} 个任务 · 共 {files} 个文件"]
@@ -1806,6 +1825,10 @@ class Handler(BaseHTTPRequestHandler):
                         n["on"] = nn["on"]
                     if "offline_enabled" in nn:
                         n["offline_enabled"] = bool(nn["offline_enabled"])
+                    if "on_start" in nn:
+                        n["on_start"] = bool(nn["on_start"])
+                    if "skip_empty" in nn:
+                        n["skip_empty"] = bool(nn["skip_empty"])
                     if "done_enabled" in nn:
                         n["done_enabled"] = bool(nn["done_enabled"])
                     if "done_idle_min" in nn:

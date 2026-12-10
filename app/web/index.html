@@ -342,13 +342,12 @@
           <option value="all">每轮同步都通知</option>
         </select>
       </label>
-      <h3 style="margin-top:18px">通知渠道</h3>
-      <div id="chanList"></div>
-      <div class="row" style="margin-top:10px">
-        <button class="btn" onclick="openChan()">+ 添加渠道</button>
-        <button class="btn" onclick="testNotify()">全部发一条</button>
+      <div class="switch" style="margin:4px 0 6px">
+        <input type="checkbox" id="setOnStart" onchange="saveNotifySilent()"><label for="setOnStart">任务开始同步时也发一条（知道它动起来了）</label>
       </div>
-      <div class="hint">微信没有官方的群机器人。想在微信里收到，用「企业微信群机器人」，或者 Server酱 / PushPlus（推到微信服务号）。同一条消息会发给下面所有启用的渠道。</div>
+      <div class="switch" style="margin:4px 0 6px">
+        <input type="checkbox" id="setSkipEmpty" onchange="saveNotifySilent()"><label for="setSkipEmpty">这一轮 0 个文件就不发通知（没变化不用吵）</label>
+      </div>
       <div class="switch" style="margin:14px 0 6px">
         <input type="checkbox" id="setDone" onchange="saveNotifySilent()"><label for="setDone">同步跑完后提醒「可以关机带走了」</label>
       </div>
@@ -357,9 +356,14 @@
         <input type="checkbox" id="setOffline" onchange="saveNotifySilent()"><label for="setOffline">对端离线提醒（设备关机或掉线太久时提醒我）</label>
       </div>
       <label class="field"><span>连续离线超过多少小时提醒</span><input id="setOfflineHours" value="24" onchange="saveNotifySilent()"></label>
-      <div class="row">
-        <button class="btn primary" onclick="saveNotify()">保存开关与范围</button>
+      <h3 style="margin-top:18px">通知渠道</h3>
+      <div id="chanList"></div>
+      <div class="row" style="margin-top:10px">
+        <button class="btn" onclick="openChan()">+ 添加渠道</button>
+        <button class="btn" onclick="testNotify()">全部发一条</button>
       </div>
+      <div class="hint">微信没有官方的群机器人。想在微信里收到，用「企业微信群机器人」，或者 Server酱 / PushPlus（推到微信服务号）。同一条消息会发给下面所有启用的渠道。</div>
+      <div class="hint">上面这些开关改完立刻保存，不用再点按钮。</div>
     </div>
     <div class="card">
       <h3>本机公钥</h3>
@@ -572,6 +576,8 @@ async function refresh(){
   if (document.activeElement !== $('setStartDelay')) $('setStartDelay').value = S.startup_delay ?? 15;
   $('setPortable').checked = !!S.portable_mode;
   $('setDone').checked = !!nf.done_enabled;
+  $('setOnStart').checked = !!nf.on_start;
+  $('setSkipEmpty').checked = nf.skip_empty !== false;
   if (document.activeElement !== $('setDoneIdle')) $('setDoneIdle').value = nf.done_idle_min || 3;
   const au = S.auth || {};
   $('setAuthUser').value = au.user || 'admin';
@@ -712,6 +718,7 @@ async function refresh(){
       <div class="detail ${detailOpen.has(t.id) ? '' : 'hide'}">
         <div class="s">每 ${t.interval}s · ${dirLabel(t)}${t.keep_versions?' · 留档 '+ (t.keep_days||7) +' 天':''}</div>
         <div class="s">上次：${fmtTime(t.last_run)} · ${t.last_files||0} 个文件 / ${t.last_size||'0'}${t.last_code && t.last_code!==0 && t.last_code!==24 ? ' · 退出码 '+t.last_code : ''}</div>
+        <div class="s">下次：${nextRunText(t, st)}</div>
       </div>
       <button class="linkbtn" style="margin-top:4px" onclick="toggleDetail('${t.id}')">${detailOpen.has(t.id) ? '收起 ▲' : '详情 ▾'}</button>
     </div>`;
@@ -787,6 +794,19 @@ function routeHtml(t, peer){
         <div class="pth">${esc(t.src)}</div></div>
       <div class="arrow"><i>→</i><span>推送</span></div>
       ${nodePeer}</div>`;
+}
+
+function nextRunText(t, st){
+  st = st || {};
+  if (!t.enabled) return '未启用，不会自动跑';
+  if (t.paused) return '已暂停，手动点「立即同步」才会跑';
+  if (st.running || st.state === 'running') return '正在同步…';
+  if (!t.last_run) return '马上（还没跑过）';
+  const next = Number(t.last_run) + Number(t.interval || 300);
+  const left = Math.round((next - Date.now() / 1000) / 60);
+  if (left <= 0) return '即将开始';
+  if (left < 60) return `${fmtTime(next)}（约 ${left} 分钟后）`;
+  return `${fmtTime(next)}（约 ${Math.round(left / 60)} 小时后）`;
 }
 
 function dirLabel(t){
@@ -1031,6 +1051,7 @@ async function saveNotifySilent(){
   const r = await api('/api/settings', {notify: {
     enabled: $('setNotify').checked, on: $('setNotifyOn').value,
     done_enabled: $('setDone').checked, done_idle_min: parseInt($('setDoneIdle').value || '3', 10),
+    on_start: $('setOnStart').checked, skip_empty: $('setSkipEmpty').checked,
     offline_enabled: $('setOffline').checked, offline_hours: parseInt($('setOfflineHours').value || '24', 10)
   }});
   toast(r.ok ? '已保存' : '保存失败');
