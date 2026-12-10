@@ -287,6 +287,20 @@
       </div>
     </div>
     <div class="card">
+      <h3>移动使用（两地搬机器）</h3>
+      <div class="switch" style="margin-bottom:6px">
+        <input type="checkbox" id="setStartup"><label for="setStartup">开机即同步：插电开机后，一发现对端上线就先跑一轮</label>
+      </div>
+      <label class="field" style="margin:8px 0 14px"><span>开机后等几秒再开始找对端（等网络起来）</span><input id="setStartDelay" value="15"></label>
+      <div class="switch" style="margin-bottom:14px">
+        <input type="checkbox" id="setPortable"><label for="setPortable">便携模式：找不到对端时不报错、不刷日志、不发离线提醒，只显示「等待上线」</label>
+      </div>
+      <div class="hint">开机即同步会先探端口，连不上就按 10s / 20s / 30s / 60s 退避重试，连上立刻跑一轮，之后交回正常间隔。</div>
+      <div class="row" style="margin-top:12px">
+        <button class="btn primary" onclick="saveMobile()">保存</button>
+      </div>
+    </div>
+    <div class="card">
       <h3>登录保护</h3>
       <div class="switch" style="margin-bottom:12px">
         <input type="checkbox" id="setAuth"><label for="setAuth">打开后访问控制台要先登录</label>
@@ -334,6 +348,10 @@
         <button class="btn" onclick="testNotify()">全部发一条</button>
       </div>
       <div class="hint">微信没有官方的群机器人。想在微信里收到，用「企业微信群机器人」，或者 Server酱 / PushPlus（推到微信服务号）。同一条消息会发给下面所有启用的渠道。</div>
+      <div class="switch" style="margin:14px 0 6px">
+        <input type="checkbox" id="setDone"><label for="setDone">同步跑完后提醒「可以关机带走了」</label>
+      </div>
+      <label class="field" style="margin:6px 0 14px"><span>安静多少分钟后才发（防止 rsync 还在收尾）</span><input id="setDoneIdle" value="3"></label>
       <div class="switch" style="margin:14px 0 10px">
         <input type="checkbox" id="setOffline"><label for="setOffline">对端离线提醒（设备关机或掉线太久时提醒我）</label>
       </div>
@@ -549,6 +567,11 @@ async function refresh(){
   $('setDiag').checked = S.ui_diag !== false;
   $('setProgress').checked = S.progress_enabled !== false;
   renderChanList();
+  $('setStartup').checked = !!S.startup_sync;
+  $('setStartDelay').value = S.startup_delay || 15;
+  $('setPortable').checked = !!S.portable_mode;
+  $('setDone').checked = !!nf.done_enabled;
+  $('setDoneIdle').value = nf.done_idle_min || 3;
   const au = S.auth || {};
   $('setAuthUser').value = au.user || 'admin';
   if (document.activeElement !== $('setAuth')) $('setAuth').checked = !!au.enabled;
@@ -609,6 +632,9 @@ async function refresh(){
     if (lastT.last_result === 'ok'){
       bcls = 'ok'; bnum = '已同步';
       bsub = `${lastT.last_files||0} 个文件 / ${lastT.last_size||'0'} · ${fmtTime(lastT.last_run)}`;
+    } else if (lastT.last_result === 'waiting'){
+      bcls = ''; bnum = '等待上线';
+      bsub = '对端不在线，便携模式下不算失败，它回来会自动补';
     } else if (lastT.last_result === 'error'){
       bcls = 'err'; bnum = '上次失败';
       bsub = (lastT.last_error || '看任务卡片里的原因').slice(0, 70);
@@ -660,6 +686,7 @@ async function refresh(){
     else if (t.paused) badge = '<span class="badge off">已暂停</span>';
     else if (key === 'done') badge = '<span class="badge ok">已同步</span>';
     else if (t.last_result === 'cancelled') badge = '<span class="badge off">已停止</span>';
+    else if (t.last_result === 'waiting') badge = '<span class="badge off">⏳ 等待上线</span>';
     else if (key === 'error') badge = '<span class="badge err">失败</span>';
     else badge = '<span class="badge off">未同步</span>';
     const progress = (t.enabled && key==='running') ? `
@@ -984,6 +1011,12 @@ async function delChan(id){
   toast('已删除'); refresh();
 }
 
+async function saveMobile(){
+  const r = await api('/api/settings', {startup_sync: $('setStartup').checked,
+                                        startup_delay: parseInt($('setStartDelay').value || '15', 10),
+                                        portable_mode: $('setPortable').checked});
+  toast(r.ok ? '已保存' : '保存失败'); refresh();
+}
 async function saveAuth(){
   const pw = $('setAuthPass').value;
   const r = await api('/api/auth/save', {enabled: $('setAuth').checked,
@@ -1004,6 +1037,7 @@ async function saveNotify(){
                               progress_enabled: $('setProgress').checked});
   const r = await api('/api/settings', {notify: {
     enabled: $('setNotify').checked, on: $('setNotifyOn').value,
+    done_enabled: $('setDone').checked, done_idle_min: parseInt($('setDoneIdle').value || '3', 10),
     offline_enabled: $('setOffline').checked, offline_hours: parseInt($('setOfflineHours').value || '24', 10)
   }});
   toast(r.ok ? '已保存' : '保存失败'); refresh();

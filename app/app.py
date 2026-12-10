@@ -21,7 +21,7 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-APP_VERSION = "2.13.0"
+APP_VERSION = "2.14.0"
 CONFIG_DIR = Path(os.environ.get("CONFIG_DIR", "/config"))
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
 SSH_DIR = Path(os.environ.get("SSH_DIR", "/ssh"))
@@ -58,8 +58,12 @@ def default_config():
         "tasks": [],
         "incoming": [],
         "notify": {"enabled": False, "webhook": "", "on": "fail",
-                   "channels": [], "offline_enabled": False, "offline_hours": 24},
+                   "channels": [], "offline_enabled": False, "offline_hours": 24,
+                   "done_enabled": False, "done_idle_min": 3},
         "auth": {"enabled": False, "user": "admin", "salt": "", "hash": "", "sessions": {}},
+        "startup_sync": False,
+        "startup_delay": 15,
+        "portable_mode": False,
         "ui_browse": True,
         "progress_enabled": True,
         "ui_diag": True,
@@ -980,28 +984,39 @@ def run_task(task_id, manual=False):
                 if code == 255:
                     kind, hint = _classify_ssh_error(out)
                     err = f"连接对端失败（255）：{tail[:120] if tail else hint}"
-                    log_line(task_id, f"  诊断：{hint}")
+                    if not cfg.get("portable_mode"):
+                        log_line(task_id, f"  诊断：{hint}")
                 else:
                     err = f"rsync 退出码 {code}" + (f"：{tail[:120]}" if tail else "")
-                log_line(task_id, f"  这一步失败，退出码 {code}，后续步骤跳过")
+                if not (cfg.get("portable_mode") and code == 255):
+                    log_line(task_id, f"  这一步失败，退出码 {code}，后续步骤跳过")
                 break
             if f1:
                 total_size = s1 if total_size in ("0",) else total_size
 
+        portable = bool(cfg.get("portable_mode"))
+        if not ok and portable and last_code == 255:
+            ok = True
+            err = ""
+            portable_wait = True
+            log_line(task_id, "对端不在线，本轮先跳过（便携模式：等它上线自动补）")
+        else:
+            portable_wait = False
         with cfg_lock:
             task["last_run"] = time.time()
-            task["last_result"] = "ok" if ok else "error"
+            task["last_result"] = ("waiting" if portable_wait else ("ok" if ok else "error"))
             task["last_files"] = total_files
             task["last_size"] = total_size
             task["last_code"] = last_code
             task["last_error"] = "" if ok else (err or "同步失败")
             save_config()
-        status.update({"state": "ok" if ok else "error", "finished": time.time(),
+        status.update({"state": "waiting" if portable_wait else ("ok" if ok else "error"),
+                       "finished": time.time(),
                        "files": total_files, "size": total_size, "code": last_code,
                        "pct": 100 if ok else status.get("pct", 0),
                        "phase": "" if ok else status.get("phase", ""),
                        "speed": "", "eta": ""})
-        log_line(task_id, f"结束：{'成功' if ok else '失败'}，本次传输 {total_files} 个文件 / {total_size}（退出码 {last_code}）")
+        log_line(task_id, f"结束：{'等对端上线' if portable_wait else ('成功' if ok else '失败')}，本次传输 {total_files} 个文件 / {total_size}（退出码 {last_code}）")
 
         # 留档清理（双向模式或勾了历史版本）
         if direction == "both" or task.get("keep_versions"):
@@ -1052,6 +1067,98 @@ def scheduler_loop():
         except Exception as e:
             print("scheduler error:", e, flush=True)
         time.sleep(3)
+
+
+def peer_port_open(peer, timeout=3):
+    """只看端口通不通，比 SSH 登录快得多，用来判断"对端回没回来"。"""
+    try:
+        with socket.create_connection((str(peer["host"]), int(peer.get("port") or SSH_PORT)),
+                                      timeout=timeout):
+            return True
+    except Exception:
+        return False
+
+
+startup_state = {"phase": "idle", "last_try": 0, "waited": 0}
+
+
+def startup_kick():
+    """开机即同步：等对端上线后立刻把所有任务先跑一轮，然后交回正常调度。"""
+    if not cfg.get("startup_sync"):
+        startup_state["phase"] = "off"
+        return
+    try:
+        delay = max(0, min(600, int(cfg.get("startup_delay") or 15)))
+    except Exception:
+        delay = 15
+    startup_state.update({"phase": "waiting", "waited": 0})
+    time.sleep(delay)
+    backoff = [10, 20, 30, 60]
+    round_no = 0
+    while True:
+        peers = list(cfg.get("peers", []))
+        if not peers:
+            startup_state["phase"] = "waiting"
+            time.sleep(60)
+            continue
+        up = [p for p in peers if peer_port_open(p)]
+        if up:
+            ups = {p["id"] for p in up}
+            startup_state["phase"] = "kicked"
+            log_line("system", f"对端已上线（{up[0].get('name')}），开始第一轮同步")
+            for t in list(cfg.get("tasks", [])):
+                if t.get("enabled") and not t.get("paused") and t.get("peer_id") in ups:
+                    start_task_async(t["id"])
+            return
+        round_no += 1
+        startup_state.update({"phase": "waiting", "last_try": time.time(), "waited": round_no})
+        if round_no in (1, 3) or round_no % 10 == 0:
+            log_line("system", "还没发现对端，等待上线中…")
+        time.sleep(backoff.pop(0) if backoff else 300)
+
+
+done_state = {"armed": False, "since": 0, "last_running": 0}
+
+
+def done_loop():
+    """所有任务都停下、且安静了 N 分钟，发一条"可以关机了"。"""
+    while True:
+        try:
+            n = cfg.get("notify") or {}
+            now = time.time()
+            any_running = any(running.values())
+            if any_running:
+                if not done_state["armed"]:
+                    done_state["armed"] = True
+                    done_state["since"] = now
+                done_state["last_running"] = now
+            elif done_state["armed"] and n.get("done_enabled"):
+                try:
+                    idle_min = max(1, min(240, int(n.get("done_idle_min") or 3)))
+                except Exception:
+                    idle_min = 3
+                if now - float(done_state["last_running"] or now) >= idle_min * 60:
+                    tasks = [t for t in cfg.get("tasks", [])
+                             if (t.get("last_run") or 0) >= float(done_state["since"]) - 1]
+                    if tasks and (cfg.get("notify") or {}).get("enabled"):
+                        files = sum(int(t.get("last_files") or 0) for t in tasks)
+                        bad = [t for t in tasks if t.get("last_result") == "error"]
+                        lines = [f"{'⚠️ 有任务失败，先看一眼' if bad else '✅ 同步完成，可以关机带走了'}",
+                                 f"设备：{cfg['node_name']}",
+                                 f"{len(tasks)} 个任务 · 共 {files} 个文件"]
+                        for t in tasks:
+                            lines.append(f"· {t.get('name')}：{t.get('last_files', 0)} 个 / "
+                                         f"{t.get('last_size', '0')}" + ("（失败）" if t.get("last_result") == "error" else ""))
+                        lines.append(f"时间：{time.strftime('%Y-%m-%d %H:%M')}")
+                        text = "\n".join(lines)
+                        chans = notify_channels()
+                        for ch in chans:
+                            send_to_channel(ch, text, "lan-sync")
+                        log_line("system", "已发送「同步完成」提醒")
+                    done_state["armed"] = False
+        except Exception as e:
+            print("done_loop error:", e, flush=True)
+        time.sleep(10)
 
 
 def peer_online(peer):
@@ -1348,6 +1455,10 @@ def snapshot():
         "auth": {"enabled": bool((cfg.get("auth") or {}).get("enabled")),
                  "user": (cfg.get("auth") or {}).get("user", "admin"),
                  "forced_off": AUTH_DISABLED},
+        "startup_sync": bool(cfg.get("startup_sync")),
+        "startup_delay": int(cfg.get("startup_delay") or 15),
+        "portable_mode": bool(cfg.get("portable_mode")),
+        "startup_state": startup_state.get("phase", "idle"),
         "progress_enabled": bool(cfg.get("progress_enabled", True)),
         "ui_diag": bool(cfg.get("ui_diag", True)),
         "data_dir": str(DATA_DIR),
@@ -1695,11 +1806,27 @@ class Handler(BaseHTTPRequestHandler):
                         n["on"] = nn["on"]
                     if "offline_enabled" in nn:
                         n["offline_enabled"] = bool(nn["offline_enabled"])
+                    if "done_enabled" in nn:
+                        n["done_enabled"] = bool(nn["done_enabled"])
+                    if "done_idle_min" in nn:
+                        try:
+                            n["done_idle_min"] = max(1, min(240, int(nn["done_idle_min"] or 3)))
+                        except Exception:
+                            pass
                     if "offline_hours" in nn:
                         try:
                             n["offline_hours"] = max(1, min(720, int(nn["offline_hours"] or 24)))
                         except Exception:
                             pass
+                if "startup_sync" in d:
+                    cfg["startup_sync"] = bool(d["startup_sync"])
+                if "startup_delay" in d:
+                    try:
+                        cfg["startup_delay"] = max(0, min(600, int(d["startup_delay"] or 15)))
+                    except Exception:
+                        pass
+                if "portable_mode" in d:
+                    cfg["portable_mode"] = bool(d["portable_mode"])
                 if "ui_browse" in d:
                     cfg["ui_browse"] = bool(d["ui_browse"])
                 if "ui_diag" in d:
@@ -1786,6 +1913,8 @@ def main():
     apply_authorized_keys()
     threading.Thread(target=scheduler_loop, daemon=True).start()
     threading.Thread(target=monitor_loop, daemon=True).start()
+    threading.Thread(target=startup_kick, daemon=True).start()
+    threading.Thread(target=done_loop, daemon=True).start()
     print(f"lan-sync {APP_VERSION} 启动：http://{local_ip()}:{WEB_PORT}", flush=True)
     ThreadingHTTPServer(("0.0.0.0", WEB_PORT), Handler).serve_forever()
 
