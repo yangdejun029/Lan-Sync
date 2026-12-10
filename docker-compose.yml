@@ -9,6 +9,7 @@ services:
     # host 网络：控制台和 sshd 直接监听在宿主机上，局域网里可直连，自动发现也靠它
     network_mode: host
     environment:
+      # - DISABLE_AUTH=1   # 忘记控制台密码时临时打开，改完密码删掉这行
       WEB_PORT: "18089"
       SSH_PORT: "19722"
       SYNC_USER: lansync

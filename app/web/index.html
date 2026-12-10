@@ -71,13 +71,56 @@
   .toast.on{opacity:1}
   .switch{display:flex;align-items:center;gap:9px;font-size:13px}
   .switch input{width:auto}
+  /* 本机 / 对端 身份标识 */
+  .selfchip{display:inline-flex;align-items:center;gap:9px;background:var(--blue-soft);
+    border:1px solid #d8e4ff;padding:5px 12px 5px 10px;border-radius:10px}
+  .selfchip em{font-style:normal;font-size:10.5px;font-weight:800;letter-spacing:.8px;color:#fff;
+    background:var(--blue);padding:2px 6px;border-radius:6px}
+  .selfchip b{font-size:15.5px;font-weight:750;letter-spacing:.2px}
+  .hero{font-size:21px!important;font-weight:750!important;letter-spacing:.2px}
+  .route{display:flex;align-items:stretch;gap:0;margin:10px 0 4px;flex-wrap:wrap}
+  .route .node{flex:1 1 220px;min-width:0;border:1px solid var(--line);border-radius:11px;
+    padding:9px 12px;background:#fbfcfe}
+  .route .node.local{border-color:#c9daff;background:#f7faff}
+  .route .node .who{display:flex;align-items:center;gap:7px;margin-bottom:3px}
+  .route .node .who em{font-style:normal;font-size:10px;font-weight:800;letter-spacing:.6px;
+    padding:2px 6px;border-radius:5px;background:#eef1f6;color:var(--muted)}
+  .route .node.local .who em{background:var(--blue);color:#fff}
+  .route .node .who b{font-size:15px;font-weight:750;letter-spacing:.2px;
+    overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .route .node .pth{font:12px/1.5 ui-monospace,Menlo,monospace;color:#5b6b80;word-break:break-all}
+  .route .arrow{flex:0 0 auto;display:flex;flex-direction:column;align-items:center;justify-content:center;
+    padding:0 12px;color:var(--muted)}
+  .route .arrow i{font-style:normal;font-size:20px;line-height:1;color:var(--blue);font-weight:700}
+  .route .arrow span{font-size:10.5px;margin-top:3px;font-weight:600}
+  /* 登录 */
+  .login-mask{position:fixed;inset:0;background:linear-gradient(160deg,#eef3ff,#f5f7fa 55%,#eaf6ff);
+    display:none;place-items:center;z-index:200;padding:20px}
+  .login-mask.on{display:grid}
+  .login-card{background:#fff;border:1px solid var(--line);border-radius:18px;padding:26px 26px 20px;
+    width:min(372px,100%);box-shadow:0 18px 50px rgba(23,42,73,.13)}
+  .login-card .logo{width:38px;height:38px;border-radius:11px;font-size:17px;margin-bottom:14px}
+  .login-card h2{margin:0 0 4px;font-size:18px;font-weight:750}
 </style>
 </head>
 <body>
+<div class="login-mask" id="loginMask">
+  <div class="login-card">
+    <div class="logo">LS</div>
+    <h2>lan-sync 控制台</h2>
+    <div class="hint" id="loginNode" style="margin:0 0 16px">—</div>
+    <label class="field"><span>用户名</span><input id="loginUser" value="admin" autocomplete="username"></label>
+    <label class="field"><span>密码</span><input id="loginPass" type="password" autocomplete="current-password"
+      onkeydown="if(event.key==='Enter')doLogin()"></label>
+    <div class="switch" style="margin:2px 0 16px"><input type="checkbox" id="loginRemember" checked><label for="loginRemember">30 天内免登录</label></div>
+    <button class="btn primary" style="width:100%" onclick="doLogin()">登录</button>
+    <div class="hint" id="loginErr" style="color:var(--red);min-height:18px;margin-top:8px"></div>
+  </div>
+</div>
 <header>
   <div class="logo">LS</div>
   <div class="brand">lan-sync 控制台</div>
-  <span class="pill" id="hdrNode">加载中…</span>
+  <span class="selfchip"><em>本机</em><b id="hdrNode">加载中…</b></span>
   <span class="pill gray" id="hdrIp">—</span>
 </header>
 <nav>
@@ -93,7 +136,7 @@
     <div class="card">
       <h3>本机</h3>
       <div class="grid">
-        <div class="kv">设备名<b id="ovName">—</b></div>
+        <div class="kv">设备名<b id="ovName" class="hero">—</b></div>
         <div class="kv">局域网地址<b id="ovIp">—</b></div>
         <div class="kv">配对码（给对方输入）<b id="ovCode">—</b></div>
         <div class="kv">接收端<b id="ovRecv">—</b></div>
@@ -147,7 +190,7 @@
       <div class="hint">配对码在对方机器的「概览」页。配对成功后，本机就能把数据推给对方。</div>
     </div>
     <div class="card">
-      <h3>已配对的设备</h3>
+      <h3>已配对的设备 <span class="pill gray">本机是「${'' }」的一方，下面都是对端</span></h3>
       <div id="peerList2"></div>
       <h3 style="margin-top:22px">允许推数据到本机的设备 <span class="pill gray" id="incomingCount">0</span></h3>
       <div id="incomingList"></div>
@@ -180,6 +223,19 @@
         <button class="btn primary" onclick="saveSettings()">保存</button>
         <button class="btn" onclick="regenCode()">重新生成配对码</button>
       </div>
+    </div>
+    <div class="card">
+      <h3>登录保护</h3>
+      <div class="switch" style="margin-bottom:12px">
+        <input type="checkbox" id="setAuth"><label for="setAuth">打开后访问控制台要先登录</label>
+      </div>
+      <label class="field"><span>用户名</span><input id="setAuthUser" value="admin" autocomplete="off"></label>
+      <label class="field"><span>新密码（留空表示不修改，至少 4 位）</span><input id="setAuthPass" type="password" autocomplete="new-password" placeholder="不修改就留空"></label>
+      <div class="row">
+        <button class="btn primary" onclick="saveAuth()">保存</button>
+        <button class="btn" onclick="logout()">退出登录</button>
+      </div>
+      <div class="hint" id="authHint">忘了密码怎么办：在 compose 里给容器加环境变量 <code>DISABLE_AUTH: "1"</code> 重启，进控制台改完密码再把这个变量删掉。</div>
     </div>
     <div class="card">
       <h3>运行环境自检</h3>
@@ -247,7 +303,7 @@
   <div class="modal">
     <h3 id="mTitle">新建同步任务</h3>
     <label class="field"><span>任务名</span><input id="fName" placeholder="例如：照片备份"></label>
-    <label class="field"><span>本机目录（容器内路径，默认挂载点 /data）</span>
+    <label class="field"><span>本机目录（这台机器上，容器内路径，默认挂载点 /data）</span>
       <div class="row" style="gap:8px"><input id="fSrc" placeholder="/data/photos" style="flex:1">
         <button class="btn browseBtn" onclick="openPicker('fSrc')" style="white-space:nowrap">浏览</button></div>
     </label>
@@ -260,7 +316,7 @@
     </label>
     <div class="hint" id="dirHint" style="margin:-6px 0 12px"></div>
     <label class="field"><span>目标设备</span><select id="fPeer"></select></label>
-    <label class="field"><span>对方目录（留空则与源目录相同）</span>
+    <label class="field"><span>对方目录（对端那台机器上，留空则与源目录相同）</span>
       <div class="row" style="gap:8px"><input id="fDst" placeholder="/data/photos" style="flex:1">
         <button class="btn browseBtn" onclick="openPicker('fDst')" style="white-space:nowrap">浏览</button></div>
       <div class="hint" style="margin-top:6px">这里浏览的是本机目录；对方路径按名字对应，一般填与上面一致的路径。</div>
@@ -348,7 +404,24 @@ function toast(msg){
 }
 async function api(path, data){
   const r = await fetch(path, data ? {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(data)} : {});
+  if (r.status === 401) { let j = {}; try { j = await r.json(); } catch(e) {}
+                          showLogin(j.node_name); return {ok:false, auth_required:true}; }
   return r.json();
+}
+function showLogin(nodeName){
+  $('loginMask').classList.add('on');
+  if (nodeName) $('loginNode').textContent = nodeName + ' · 需要登录';
+  setTimeout(()=>{ const el = $('loginUser').value ? $('loginPass') : $('loginUser'); el && el.focus(); }, 80);
+}
+async function doLogin(){
+  $('loginErr').textContent = '';
+  const r = await api('/api/login', {user: $('loginUser').value.trim(),
+                                     password: $('loginPass').value,
+                                     remember: $('loginRemember').checked});
+  if (!r.ok) { $('loginErr').textContent = r.error || '登录失败'; return; }
+  $('loginPass').value = '';
+  $('loginMask').classList.remove('on');
+  refresh();
 }
 function fmtTime(ts){ if(!ts) return '—'; const d = new Date(ts*1000);
   const p = n => String(n).padStart(2,'0');
@@ -358,6 +431,7 @@ function esc(s){ return String(s??'').replace(/[&<>"]/g, c=>({'&':'&amp;','<':'&
 /* ---------- 登录/刷新 ---------- */
 async function refresh(){
   S = await api('/api/state');
+  if (!S || S.auth_required) return;
   $('hdrNode').textContent = S.node_name;
   $('hdrIp').textContent = S.ip;
   $('ovName').textContent = S.node_name;
@@ -376,6 +450,13 @@ async function refresh(){
   $('setDiag').checked = S.ui_diag !== false;
   $('setProgress').checked = S.progress_enabled !== false;
   renderChanList();
+  const au = S.auth || {};
+  $('setAuthUser').value = au.user || 'admin';
+  if (document.activeElement !== $('setAuth')) $('setAuth').checked = !!au.enabled;
+  if (au.forced_off) {
+    $('setAuth').checked = false; $('setAuth').disabled = true;
+    $('authHint').textContent = '当前容器设了 DISABLE_AUTH=1，登录被强制关闭。去掉这个环境变量并重启才会生效。';
+  }
   document.querySelectorAll('.diagBtn').forEach(b=>{ b.style.display = (S.ui_diag === false) ? 'none' : ''; });
   document.querySelectorAll('.browseBtn').forEach(b=>{ b.style.display = (S.ui_browse === false) ? 'none' : ''; });
   if (document.activeElement !== $('setOfflineHours')) $('setOfflineHours').value = nf.offline_hours || 24;
@@ -458,7 +539,8 @@ async function refresh(){
           <button class="btn" onclick="openTask('${t.id}')">编辑</button>
           <button class="btn danger" onclick="delTask('${t.id}')">删除</button>
         </span></div>
-      <div class="s">${esc(t.src)} → ${esc(peer?peer.name:'已失效的设备')}${peer?':'+esc(t.dst||t.src):''} · 每 ${t.interval}s · ${dirLabel(t)}${t.keep_versions?' · 留档 '+ (t.keep_days||7) +' 天':''}</div>
+      ${routeHtml(t, peer)}
+      <div class="s">每 ${t.interval}s · ${dirLabel(t)}${t.keep_versions?' · 留档 '+ (t.keep_days||7) +' 天':''}</div>
       <div class="s">上次：${fmtTime(t.last_run)} · ${t.last_files||0} 个文件 / ${t.last_size||'0'}${t.last_code && t.last_code!==0 && t.last_code!==24 ? ' · 退出码 '+t.last_code : ''}</div>
       ${progress}
       ${t.last_result==='error' && t.last_error ? `<div class="s" style="color:var(--red)">原因：${esc(t.last_error)}</div>` : ''}
@@ -505,6 +587,36 @@ function openTask(id){
   $('mask').classList.add('on');
 }
 function closeModal(){ $('mask').classList.remove('on'); }
+
+/* 把「谁 → 谁」画成两个块：箭头永远指向数据流动方向，左边是源、右边是目标 */
+function routeHtml(t, peer){
+  const localName = (S && S.node_name) || '本机';
+  const peerName = peer ? peer.name : '已失效的设备';
+  const peerHost = peer ? (peer.host + ':' + peer.port) : '';
+  const d = t.direction || 'push';
+  const nodePeer = `<div class="node">
+      <div class="who"><em>对端</em><b>${esc(peerName)}</b></div>
+      <div class="pth">${esc(t.dst || t.src)}${peerHost?'<span style="color:#98a6b8"> · '+esc(peerHost)+'</span>':''}</div></div>`;
+  if (d === 'pull'){
+    return `<div class="route"><div class="node"><div class="who"><em>源</em><b>${esc(peerName)}</b></div>
+        <div class="pth">${esc(t.dst || t.src)}</div></div>
+      <div class="arrow"><i>→</i><span>拉取</span></div>
+      <div class="node local"><div class="who"><em>目标 · 本机</em><b>${esc(localName)}</b></div>
+        <div class="pth">${esc(t.src)}</div></div></div>`;
+  }
+  if (d === 'both'){
+    return `<div class="route">
+      <div class="node local"><div class="who"><em>本机</em><b>${esc(localName)}</b></div>
+        <div class="pth">${esc(t.src)}</div></div>
+      <div class="arrow"><i>⇄</i><span>双向合并</span></div>
+      ${nodePeer}</div>`;
+  }
+  return `<div class="route">
+      <div class="node local"><div class="who"><em>源 · 本机</em><b>${esc(localName)}</b></div>
+        <div class="pth">${esc(t.src)}</div></div>
+      <div class="arrow"><i>→</i><span>推送</span></div>
+      ${nodePeer}</div>`;
+}
 
 function dirLabel(t){
   const d = t.direction || 'push';
@@ -727,6 +839,21 @@ async function delChan(id){
   if (!confirm('删除这个通知渠道？')) return;
   await api('/api/notify/channel/delete', {id});
   toast('已删除'); refresh();
+}
+
+async function saveAuth(){
+  const pw = $('setAuthPass').value;
+  const r = await api('/api/auth/save', {enabled: $('setAuth').checked,
+                                         user: $('setAuthUser').value.trim() || 'admin',
+                                         password: pw});
+  if (!r.ok) return toast(r.error || '保存失败');
+  $('setAuthPass').value = '';
+  toast($('setAuth').checked ? '已开启登录保护' : '已保存');
+  refresh();
+}
+async function logout(){
+  await api('/api/logout', {});
+  location.reload();
 }
 
 async function saveNotify(){

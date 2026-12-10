@@ -4,6 +4,7 @@
 只用标准库，镜像里不需要 pip 装任何东西。
 """
 import concurrent.futures
+import hashlib
 import json
 import os
 import re
@@ -20,7 +21,7 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-APP_VERSION = "2.11.0"
+APP_VERSION = "2.12.0"
 CONFIG_DIR = Path(os.environ.get("CONFIG_DIR", "/config"))
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
 SSH_DIR = Path(os.environ.get("SSH_DIR", "/ssh"))
@@ -58,6 +59,7 @@ def default_config():
         "incoming": [],
         "notify": {"enabled": False, "webhook": "", "on": "fail",
                    "channels": [], "offline_enabled": False, "offline_hours": 24},
+        "auth": {"enabled": False, "user": "admin", "salt": "", "hash": "", "sessions": {}},
         "ui_browse": True,
         "progress_enabled": True,
         "ui_diag": True,
@@ -332,6 +334,57 @@ def send_notify(text, title="lan-sync"):
         else:
             log_line("system", f"通知发送失败（{name}）：{err}")
     return ok_any
+
+
+# ---------------------------------------------------------------- 登录鉴权
+AUTH_COOKIE = "lansync_sid"
+AUTH_DAYS = 30
+AUTH_DISABLED = os.environ.get("DISABLE_AUTH", "").strip() in ("1", "true", "yes", "on")
+
+
+def _pw_hash(password: str, salt: str = "") -> tuple:
+    salt = salt or secrets.token_hex(16)
+    h = hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), 120000).hex()
+    return salt, h
+
+
+def auth_on() -> bool:
+    return (not AUTH_DISABLED) and bool((cfg.get("auth") or {}).get("enabled"))
+
+
+def _sessions() -> dict:
+    a = cfg.setdefault("auth", {})
+    return a.setdefault("sessions", {})
+
+
+def new_session(days: int = AUTH_DAYS) -> str:
+    tok = secrets.token_urlsafe(32)
+    with cfg_lock:
+        ses = _sessions()
+        now = time.time()
+        for k in [k for k, v in ses.items() if v < now]:
+            ses.pop(k, None)
+        ses[tok] = now + days * 86400
+        save_config()
+    return tok
+
+
+def drop_session(tok: str):
+    if not tok:
+        return
+    with cfg_lock:
+        _sessions().pop(tok, None)
+        save_config()
+
+
+def check_password(user: str, password: str) -> bool:
+    a = cfg.get("auth") or {}
+    if not a.get("hash"):
+        return False
+    if user and a.get("user") and user != a["user"]:
+        return False
+    _, h = _pw_hash(password, a.get("salt", ""))
+    return secrets.compare_digest(h, a["hash"])
 
 
 # ---------------------------------------------------------------- 同步
@@ -1292,6 +1345,9 @@ def snapshot():
         "notify": cfg.get("notify", {}),
         "channel_types": CHANNEL_TYPES,
         "ui_browse": bool(cfg.get("ui_browse", True)),
+        "auth": {"enabled": bool((cfg.get("auth") or {}).get("enabled")),
+                 "user": (cfg.get("auth") or {}).get("user", "admin"),
+                 "forced_off": AUTH_DISABLED},
         "progress_enabled": bool(cfg.get("progress_enabled", True)),
         "ui_diag": bool(cfg.get("ui_diag", True)),
         "data_dir": str(DATA_DIR),
@@ -1325,6 +1381,35 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def cookie_token(self):
+        raw = self.headers.get("Cookie") or ""
+        for part in raw.split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == AUTH_COOKIE:
+                return v
+        return ""
+
+    def logged_in(self):
+        if not auth_on():
+            return True
+        tok = self.cookie_token()
+        exp = _sessions().get(tok)
+        return bool(exp and exp > time.time())
+
+    def guard(self, p):
+        """未登录时拦下除登录接口和静态页以外的所有请求。返回 True 表示已拦截。"""
+        if self.logged_in():
+            return False
+        if p in ("/", "/index.html", "/api/login", "/api/login_info"):
+            return False
+        self.send_json({"ok": False, "error": "请先登录", "auth_required": True,
+                        "node_name": cfg["node_name"]}, 401)
+        return True
+
+    def set_cookie(self, tok, days=AUTH_DAYS):
+        self.send_header("Set-Cookie",
+                         f"{AUTH_COOKIE}={tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age={int(days*86400)}")
+
     def body(self):
         n = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(n) if n else b"{}"
@@ -1336,6 +1421,11 @@ class Handler(BaseHTTPRequestHandler):
     # -- routes
     def do_GET(self):
         p = self.path.split("?")[0]
+        if self.guard(p):
+            return
+        if p == "/api/login_info":
+            return self.send_json({"auth": auth_on(), "user": (cfg.get("auth") or {}).get("user", "admin"),
+                                   "node_name": cfg["node_name"], "version": APP_VERSION})
         if p in ("/", "/index.html"):
             return self.send_file(WEB_ROOT / "index.html")
         if p == "/api/info":
@@ -1372,6 +1462,66 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         p = self.path.split("?")[0]
         d = self.body()
+        if self.guard(p):
+            return
+
+        if p == "/api/login":
+            time.sleep(0.4)  # 拖慢暴力尝试
+            if not auth_on():
+                return self.send_json({"ok": True})
+            if not check_password(str(d.get("user", "")).strip(), str(d.get("password", ""))):
+                log_line("system", f"登录失败：来自 {self.client_address[0]}")
+                return self.send_json({"ok": False, "error": "用户名或密码不对"})
+            tok = new_session(30 if d.get("remember", True) else 1)
+            log_line("system", f"登录成功：来自 {self.client_address[0]}")
+            body = json.dumps({"ok": True}, ensure_ascii=False).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.set_cookie(tok, 30 if d.get("remember", True) else 1)
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        if p == "/api/logout":
+            drop_session(self.cookie_token())
+            body = json.dumps({"ok": True}, ensure_ascii=False).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Set-Cookie", f"{AUTH_COOKIE}=; Path=/; Max-Age=0")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        if p == "/api/auth/save":
+            pw = str(d.get("password") or "")
+            want = bool(d.get("enabled"))
+            with cfg_lock:
+                a = cfg.setdefault("auth", {})
+                if d.get("user"):
+                    a["user"] = str(d["user"]).strip() or "admin"
+                if pw:
+                    if len(pw) < 4:
+                        return self.send_json({"ok": False, "error": "密码太短，至少 4 位"})
+                    a["salt"], a["hash"] = _pw_hash(pw)
+                    a["sessions"] = {}   # 改密码后旧登录全部失效
+                if want and not a.get("hash"):
+                    return self.send_json({"ok": False, "error": "先填一个密码再打开登录保护"})
+                a["enabled"] = want
+                save_config()
+            log_line("system", "登录保护已" + ("开启" if want else "关闭"))
+            if want and pw:
+                tok = new_session()
+                body = json.dumps({"ok": True}, ensure_ascii=False).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.set_cookie(tok)
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            return self.send_json({"ok": True})
 
         if p == "/api/pair_request":
             if str(d.get("code", "")).strip() != cfg["pair_code"]:
