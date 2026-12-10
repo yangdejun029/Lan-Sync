@@ -201,24 +201,28 @@
     <div class="card">
       <h3>同步通知</h3>
       <div class="switch" style="margin-bottom:14px">
-        <input type="checkbox" id="setNotify"><label for="setNotify">开启同步结果通知（飞书群机器人 / 通用 Webhook）</label>
+        <input type="checkbox" id="setNotify"><label for="setNotify">开启同步结果通知</label>
       </div>
-      <label class="field"><span>Webhook 地址</span><input id="setHook" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/xxxx"></label>
       <label class="field"><span>通知范围</span>
         <select id="setNotifyOn">
           <option value="fail">只在失败时通知</option>
           <option value="all">每轮同步都通知</option>
         </select>
       </label>
+      <h3 style="margin-top:18px">通知渠道</h3>
+      <div id="chanList"></div>
+      <div class="row" style="margin-top:10px">
+        <button class="btn" onclick="openChan()">+ 添加渠道</button>
+        <button class="btn" onclick="testNotify()">全部发一条</button>
+      </div>
+      <div class="hint">微信没有官方的群机器人。想在微信里收到，用「企业微信群机器人」，或者 Server酱 / PushPlus（推到微信服务号）。同一条消息会发给下面所有启用的渠道。</div>
       <div class="switch" style="margin:14px 0 10px">
         <input type="checkbox" id="setOffline"><label for="setOffline">对端离线提醒（设备关机或掉线太久时提醒我）</label>
       </div>
       <label class="field"><span>连续离线超过多少小时提醒</span><input id="setOfflineHours" value="24"></label>
       <div class="row">
-        <button class="btn primary" onclick="saveNotify()">保存</button>
-        <button class="btn" onclick="testNotify()">发送测试消息</button>
+        <button class="btn primary" onclick="saveNotify()">保存开关与范围</button>
       </div>
-      <div class="hint">飞书群 → 设置 → 群机器人 → 添加自定义机器人，复制 webhook 地址即可。</div>
     </div>
     <div class="card">
       <h3>本机公钥</h3>
@@ -271,6 +275,23 @@
     <div class="row" style="justify-content:flex-end">
       <button class="btn" onclick="closeModal()">取消</button>
       <button class="btn primary" onclick="saveTask()">保存</button>
+    </div>
+  </div>
+</div>
+
+<div class="mask" id="chanMask">
+  <div class="modal" style="width:560px">
+    <h3 id="chanTitle">添加通知渠道</h3>
+    <label class="field"><span>类型</span>
+      <select id="chanType" onchange="renderChanFields()"></select>
+    </label>
+    <label class="field"><span>备注名（可留空）</span><input id="chanName" placeholder="例如：家里的群"></label>
+    <div id="chanFields"></div>
+    <div class="hint" id="chanHint"></div>
+    <div class="row" style="justify-content:flex-end;margin-top:16px;gap:8px">
+      <button class="btn" onclick="testChanForm()">测试这条</button>
+      <button class="btn" onclick="document.getElementById('chanMask').classList.remove('on')">取消</button>
+      <button class="btn primary" onclick="saveChan()">保存</button>
     </div>
   </div>
 </div>
@@ -345,13 +366,13 @@ async function refresh(){
   if (document.activeElement !== $('setName')) $('setName').value = S.node_name;
   $('setRecv').checked = !!S.allow_receive;
   const nf = S.notify || {};
-  if (document.activeElement !== $('setHook')) $('setHook').value = nf.webhook || '';
   $('setNotify').checked = !!nf.enabled;
   $('setNotifyOn').value = nf.on || 'fail';
   $('setOffline').checked = !!nf.offline_enabled;
   $('setBrowse').checked = S.ui_browse !== false;
   $('setDiag').checked = S.ui_diag !== false;
   $('setProgress').checked = S.progress_enabled !== false;
+  renderChanList();
   document.querySelectorAll('.diagBtn').forEach(b=>{ b.style.display = (S.ui_diag === false) ? 'none' : ''; });
   document.querySelectorAll('.browseBtn').forEach(b=>{ b.style.display = (S.ui_browse === false) ? 'none' : ''; });
   if (document.activeElement !== $('setOfflineHours')) $('setOfflineHours').value = nf.offline_hours || 24;
@@ -625,11 +646,88 @@ function onKeepChange(){
   $('fKeepDaysWrap').style.display = $('fKeep').checked ? 'block' : 'none';
 }
 
+/* ---------- 通知渠道 ---------- */
+let editingChan = null;
+
+function chanTypes(){ return S.channel_types || {}; }
+
+function renderChanList(){
+  const list = (S.notify && S.notify.channels) || [];
+  const meta = chanTypes();
+  $('chanList').innerHTML = list.length ? list.map(c=>{
+    const label = (meta[c.type]||{}).label || c.type;
+    return `<div class="item">
+      <div class="t">${esc(c.name||label)} <span class="badge ok">${esc(label)}</span>
+        <span style="margin-left:auto" class="row">
+          <button class="btn" onclick="testChanById('${c.id}')">测试</button>
+          <button class="btn" onclick="openChan('${c.id}')">编辑</button>
+          <button class="btn danger" onclick="delChan('${c.id}')">删除</button>
+        </span></div>
+    </div>`;
+  }).join('') : '<div class="empty">还没有渠道，点下面添加一个</div>';
+}
+
+function openChan(id){
+  const meta = chanTypes();
+  editingChan = id ? ((S.notify.channels||[]).find(c=>c.id===id) || null) : null;
+  $('chanTitle').textContent = editingChan ? '编辑通知渠道' : '添加通知渠道';
+  $('chanType').innerHTML = Object.entries(meta).map(([k,v])=>
+    `<option value="${k}">${esc(v.label)}</option>`).join('');
+  $('chanType').value = editingChan ? editingChan.type : 'wecom';
+  $('chanName').value = editingChan ? (editingChan.name||'') : '';
+  renderChanFields(editingChan ? editingChan.params : {});
+  $('chanMask').classList.add('on');
+}
+
+function renderChanFields(values){
+  const meta = chanTypes()[$('chanType').value] || {fields:[], hint:''};
+  const v = values || {};
+  $('chanFields').innerHTML = (meta.fields||[]).map(([k,label,ph])=>
+    `<label class="field"><span>${esc(label)}</span>
+      <input id="cf_${k}" value="${esc(v[k]||'')}" placeholder="${esc(ph||'')}"></label>`).join('');
+  $('chanHint').textContent = meta.hint || '';
+}
+
+function collectChan(){
+  const type = $('chanType').value;
+  const meta = chanTypes()[type] || {fields:[]};
+  const params = {};
+  (meta.fields||[]).forEach(([k])=>{ params[k] = ($('cf_'+k) ? $('cf_'+k).value.trim() : ''); });
+  return {id: editingChan ? editingChan.id : '', type,
+          name: $('chanName').value.trim() || meta.label, enabled: true, params};
+}
+
+async function saveChan(){
+  const ch = collectChan();
+  const missing = Object.entries(ch.params).filter(([k,v])=>!v && k!=='secret' && k!=='chat_id');
+  if (missing.length && (ch.params.url !== undefined || ch.params.webhook !== undefined))
+    return toast('还没填完整：' + missing.map(([k])=>k).join('、'));
+  const r = await api('/api/notify/channel/save', {channel: ch});
+  if (!r.ok) return toast(r.error || '保存失败');
+  toast('已保存'); $('chanMask').classList.remove('on'); refresh();
+}
+
+async function testChanForm(){
+  const r = await api('/api/notify/channel/test', {channel: collectChan()});
+  toast(r.ok ? '收到就说明通了' : ('没通：' + (r.error||'检查参数')));
+}
+
+async function testChanById(id){
+  const r = await api('/api/notify/channel/test', {channel: {id}});
+  toast(r.ok ? '已发送，去群里看看' : ('没通：' + (r.error||'检查参数')));
+}
+
+async function delChan(id){
+  if (!confirm('删除这个通知渠道？')) return;
+  await api('/api/notify/channel/delete', {id});
+  toast('已删除'); refresh();
+}
+
 async function saveNotify(){
   await api('/api/settings', {ui_browse: $('setBrowse').checked, ui_diag: $('setDiag').checked,
                               progress_enabled: $('setProgress').checked});
   const r = await api('/api/settings', {notify: {
-    enabled: $('setNotify').checked, webhook: $('setHook').value.trim(), on: $('setNotifyOn').value,
+    enabled: $('setNotify').checked, on: $('setNotifyOn').value,
     offline_enabled: $('setOffline').checked, offline_hours: parseInt($('setOfflineHours').value || '24', 10)
   }});
   toast(r.ok ? '已保存' : '保存失败'); refresh();
@@ -786,6 +884,7 @@ showTab(location.hash.slice(1) || 'overview');
 $('mask').onclick = e => { if (e.target === $('mask')) closeModal(); };
 $('picker').onclick = e => { if (e.target === $('picker')) pkClose(); };
 $('diagMask').onclick = e => { if (e.target === $('diagMask')) $('diagMask').classList.remove('on'); };
+$('chanMask').onclick = e => { if (e.target === $('chanMask')) $('chanMask').classList.remove('on'); };
 
 refresh();
 let refreshTimer = null;

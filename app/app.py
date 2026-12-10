@@ -20,7 +20,7 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-APP_VERSION = "2.9.0"
+APP_VERSION = "2.10.0"
 CONFIG_DIR = Path(os.environ.get("CONFIG_DIR", "/config"))
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
 SSH_DIR = Path(os.environ.get("SSH_DIR", "/ssh"))
@@ -57,7 +57,7 @@ def default_config():
         "tasks": [],
         "incoming": [],
         "notify": {"enabled": False, "webhook": "", "on": "fail",
-                   "offline_enabled": False, "offline_hours": 24},
+                   "channels": [], "offline_enabled": False, "offline_hours": 24},
         "ui_browse": True,
         "progress_enabled": True,
         "ui_diag": True,
@@ -203,23 +203,135 @@ def browse_mkdir(raw, name):
 
 
 # ---------------------------------------------------------------- 通知
-def send_notify(text):
-    n = cfg.get("notify") or {}
-    if not n.get("enabled") or not str(n.get("webhook", "")).strip():
-        return False
-    url = str(n["webhook"]).strip()
-    payload = {"msg_type": "text", "content": {"text": text}}
-    if "feishu" not in url and "larksuite" not in url:
-        payload = {"text": text}
+CHANNEL_TYPES = {
+    "wecom": {"label": "企业微信群机器人", "hint": "群设置 → 群机器人 → 添加 → 复制 Webhook，取 key= 后面那段",
+              "fields": [["key", "机器人 Key", "693a91f6-7xxx-4bc4-97a0-0ec2sifa5aaa"]]},
+    "feishu": {"label": "飞书群机器人", "hint": "飞书群 → 设置 → 群机器人 → 添加自定义机器人，复制 Webhook",
+               "fields": [["webhook", "Webhook 地址", "https://open.feishu.cn/open-apis/bot/v2/hook/xxxx"]]},
+    "dingtalk": {"label": "钉钉群机器人", "hint": "钉钉群 → 群设置 → 智能群助手 → 自定义机器人；加签的话把密钥也填上",
+                 "fields": [["webhook", "Webhook 地址", "https://oapi.dingtalk.com/robot/send?access_token=xxx"],
+                            ["secret", "加签密钥（可留空）", "SECxxxx"]]},
+    "serverchan": {"label": "Server酱（微信推送）", "hint": "sct.ftqq.com 登录后拿 SendKey，消息会推到你的微信服务号",
+                   "fields": [["sendkey", "SendKey", "SCTxxxxxx"]]},
+    "pushplus": {"label": "PushPlus（微信推送）", "hint": "pushplus.plus 微信扫码登录，复制 token",
+                 "fields": [["token", "Token", "xxxxxxxxxxxxxxxx"]]},
+    "telegram": {"label": "Telegram Bot", "hint": "找 @BotFather 建机器人拿 token，再找 @userinfobot 拿自己的 chat_id",
+                 "fields": [["token", "Bot Token", "123456:ABC-DEF..."], ["chat_id", "Chat ID", "123456789"]]},
+    "bark": {"label": "Bark（iOS 推送）", "hint": "Bark App 里复制的那串地址，形如 https://api.day.app/你的key",
+             "fields": [["url", "Bark 地址", "https://api.day.app/xxxxxx"]]},
+    "ntfy": {"label": "ntfy（自建/公共推送）", "hint": "服务器地址 + 频道名；手机装 ntfy App 订阅同名频道",
+             "fields": [["url", "服务器地址", "https://ntfy.sh"], ["topic", "频道名", "lan-sync"]]},
+    "gotify": {"label": "Gotify（自建推送）", "hint": "自建 Gotify 的地址和应用 token",
+               "fields": [["url", "服务器地址", "https://push.example.com"], ["token", "应用 Token", "A.xxxxxx"]]},
+    "generic": {"label": "通用 Webhook（自定义）", "hint": "POST 一段 JSON：{\"text\": \"消息内容\"}，适合接自己的服务",
+                "fields": [["url", "地址", "http://192.168.1.10:8080/hook"]]},
+}
+
+
+def _channel_request(ch, text, title="lan-sync"):
+    """把一条消息翻译成各平台要的请求。返回 (url, data, headers, method)。"""
+    t = ch.get("type")
+    p = ch.get("params") or {}
+    j = {"Content-Type": "application/json"}
+
+    def body(obj):
+        return json.dumps(obj, ensure_ascii=False).encode()
+
+    if t == "wecom":
+        key = str(p.get("key", "")).strip()
+        return (f"https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key={key}",
+                body({"msgtype": "text", "text": {"content": text}}), j, "POST")
+    if t == "feishu":
+        return (str(p.get("webhook", "")).strip(),
+                body({"msg_type": "text", "content": {"text": text}}), j, "POST")
+    if t == "dingtalk":
+        url = str(p.get("webhook", "")).strip()
+        secret = str(p.get("secret", "")).strip()
+        if secret:
+            import base64
+            import hashlib
+            import hmac
+            ts = str(int(time.time() * 1000))
+            sign = base64.b64encode(hmac.new(secret.encode(), f"{ts}\n{secret}".encode(),
+                                             hashlib.sha256).digest())
+            url += f"&timestamp={ts}&sign={urllib.parse.quote_plus(sign)}"
+        return url, body({"msgtype": "text", "text": {"content": text}}), j, "POST"
+    if t == "serverchan":
+        key = str(p.get("sendkey", "")).strip()
+        return (f"https://sctapi.ftqq.com/{key}.send",
+                urllib.parse.urlencode({"title": title, "desp": text}).encode(),
+                {"Content-Type": "application/x-www-form-urlencoded"}, "POST")
+    if t == "pushplus":
+        return ("https://www.pushplus.plus/send",
+                body({"token": str(p.get("token", "")).strip(), "title": title,
+                      "content": text.replace("\n", "<br>"), "template": "html"}), j, "POST")
+    if t == "telegram":
+        return (f"https://api.telegram.org/bot{str(p.get('token', '')).strip()}/sendMessage",
+                body({"chat_id": str(p.get("chat_id", "")).strip(), "text": text}), j, "POST")
+    if t == "bark":
+        base = str(p.get("url", "")).strip().rstrip("/")
+        return (f"{base}/{urllib.parse.quote(title)}/{urllib.parse.quote(text)}", None, {}, "GET")
+    if t == "ntfy":
+        base = str(p.get("url", "https://ntfy.sh")).strip().rstrip("/")
+        topic = str(p.get("topic", "")).strip()
+        return (f"{base}/{topic}", text.encode(),
+                {"Title": title.encode("utf-8").decode("latin-1", "ignore"),
+                 "Content-Type": "text/plain; charset=utf-8"}, "POST")
+    if t == "gotify":
+        base = str(p.get("url", "")).strip().rstrip("/")
+        return (f"{base}/message?token={str(p.get('token', '')).strip()}",
+                body({"title": title, "message": text, "priority": 5}), j, "POST")
+    return (str(p.get("url", "")).strip(), body({"text": text}), j, "POST")
+
+
+def send_to_channel(ch, text, title="lan-sync"):
+    url, data, headers, method = _channel_request(ch, text, title)
+    if not url:
+        return False, "地址没填"
     try:
-        req = urllib.request.Request(url, data=json.dumps(payload, ensure_ascii=False).encode(),
-                                     headers={"Content-Type": "application/json"})
-        urllib.request.urlopen(req, timeout=8).read()
-        log_line("system", "已发送同步通知")
-        return True
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        with urllib.request.urlopen(req, timeout=10) as r:
+            raw = r.read().decode("utf-8", "ignore")
+        try:
+            resp = json.loads(raw)
+            if isinstance(resp, dict):
+                code = resp.get("errcode", resp.get("code", resp.get("status", 0)))
+                if str(code) not in ("0", "200", "None") and resp.get("ok") is not True:
+                    return False, f"平台返回 {code}：{raw[:120]}"
+        except Exception:
+            pass
+        return True, ""
     except Exception as e:
-        log_line("system", f"通知发送失败：{e}")
+        return False, str(e)[:160]
+
+
+def notify_channels():
+    n = cfg.get("notify") or {}
+    chans = [c for c in (n.get("channels") or []) if c.get("enabled", True)]
+    if not chans and str(n.get("webhook", "")).strip():
+        old = str(n["webhook"]).strip()
+        chans = [{"id": "legacy", "type": "feishu" if "feishu" in old or "larksuite" in old else "generic",
+                  "name": "默认", "enabled": True, "params": {"webhook": old} if "hook/=" in old or "feishu" in old else {"url": old}}]
+    return chans
+
+
+def send_notify(text, title="lan-sync"):
+    n = cfg.get("notify") or {}
+    if not n.get("enabled"):
         return False
+    chans = notify_channels()
+    if not chans:
+        return False
+    ok_any = False
+    for ch in chans:
+        ok, err = send_to_channel(ch, text, title)
+        name = ch.get("name") or CHANNEL_TYPES.get(ch.get("type"), {}).get("label", ch.get("type"))
+        if ok:
+            ok_any = True
+            log_line("system", f"通知已发送：{name}")
+        else:
+            log_line("system", f"通知发送失败（{name}）：{err}")
+    return ok_any
 
 
 # ---------------------------------------------------------------- 同步
@@ -1162,6 +1274,7 @@ def snapshot():
         "incoming": cfg.get("incoming", []),
         "status": state,
         "notify": cfg.get("notify", {}),
+        "channel_types": CHANNEL_TYPES,
         "ui_browse": bool(cfg.get("ui_browse", True)),
         "progress_enabled": bool(cfg.get("progress_enabled", True)),
         "ui_diag": bool(cfg.get("ui_diag", True)),
@@ -1436,9 +1549,52 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 return self.send_json({"ok": False, "error": str(e)})
 
+        if p == "/api/notify/channel/save":
+            ch = d.get("channel") or {}
+            ch["type"] = ch.get("type") if ch.get("type") in CHANNEL_TYPES else "generic"
+            ch["params"] = ch.get("params") or {}
+            with cfg_lock:
+                n = cfg.setdefault("notify", {})
+                chans = [x for x in (n.get("channels") or []) if x.get("id") != ch.get("id")]
+                ch.setdefault("id", new_id("ch"))
+                ch.setdefault("name", CHANNEL_TYPES[ch["type"]]["label"])
+                ch.setdefault("enabled", True)
+                chans.append(ch)
+                n["channels"] = chans
+                n.pop("webhook", None)
+                save_config()
+            log_line("system", f"通知渠道已保存：{ch.get('name')}")
+            return self.send_json({"ok": True, "channel": ch})
+
+        if p == "/api/notify/channel/delete":
+            with cfg_lock:
+                n = cfg.setdefault("notify", {})
+                n["channels"] = [x for x in (n.get("channels") or []) if x.get("id") != d.get("id")]
+                save_config()
+            return self.send_json({"ok": True})
+
+        if p == "/api/notify/channel/test":
+            ch = d.get("channel") or {}
+            if ch.get("id"):
+                ch = next((x for x in (cfg.get("notify", {}).get("channels") or [])
+                           if x.get("id") == ch["id"]), ch)
+            try:
+                ok, err = send_to_channel(ch, "这是一条 lan-sync 测试消息，收到就说明这条通道通了。", "lan-sync 测试")
+            except Exception as e:
+                return self.send_json({"ok": False, "error": str(e)})
+            return self.send_json({"ok": ok, "error": err})
+
         if p == "/api/notify/test":
-            ok = send_notify(f"🔔 lan-sync 测试消息\n设备：{cfg['node_name']}\n收到说明通知配置可用。")
-            return self.send_json({"ok": ok, "error": "" if ok else "发送失败，检查 webhook 地址和开关"})
+            text = f"🔔 lan-sync 测试消息\n设备：{cfg['node_name']}\n收到说明这条通道可用。"
+            chans = notify_channels()
+            if not chans:
+                return self.send_json({"ok": False, "error": "还没有配置任何渠道"})
+            results = []
+            for ch in chans:
+                ok, err = send_to_channel(ch, text, "lan-sync 测试")
+                results.append({"name": ch.get("name") or ch.get("type"), "ok": ok, "error": err})
+            return self.send_json({"ok": all(r["ok"] for r in results), "results": results,
+                                   "error": "" if all(r["ok"] for r in results) else "有渠道没发出去"})
 
         if p == "/api/keys/regenerate":
             try:
