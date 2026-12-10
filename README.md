@@ -263,6 +263,31 @@ PT/BT 下载中的文件，扩展名和成品不一样（qBittorrent 是 `.xxx.!
 
 界面里每台机器的身份都标着：顶栏蓝色「本机」后面是本机名字，任务卡片把「源 → 目标」摊成左右两块，本机那块是蓝底，对端那块标着主机名和 `IP:SSH端口`。拉取（pull）的任务会自动把对端摆在左边当源，箭头永远指向数据流动的方向。
 
+## 同步多个目录（多个挂载点）
+
+任务里的路径不限于 `/data`——**任何挂进容器的目录都能填**。想同步好几个位置，就在 compose 里多写几个 `volumes`：
+
+```yaml
+    volumes:
+      - ./config:/config
+      - ./ssh:/ssh
+      - /volume1/Video:/data
+      - /volume2/电影:/data-movies      # 第二个位置，容器内路径随便起名
+      - /volume3/照片:/data-photos
+      - /volume4/备份:/data-backup
+```
+
+重启后，目录浏览器的顶部会多出一排可点的小按钮，直接在这些挂载点之间跳（2.18.0 起会自动发现挂载点，不用配 `BROWSE_ROOTS`）。只有一个挂载点时和以前一样，什么都不多。
+
+任务里正常填 `/data-movies` 这样的容器内路径即可，源和目标都能用。
+
+**“映射父目录但排除其中几个子目录”——Docker 做不到。** bind mount 是整目录搬进去，没有排除语法。所以两种情况分开处理：
+
+- **不想让某些目录进容器**（更安全，推荐）：别映射父目录，只挑需要的子目录逐个映射。比如 `/volume2` 下有电影、电视剧、`private`，就只写 `/volume2/电影:/data-movies` 和 `/volume2/电视剧:/data-tv`，`private` 根本进不来。
+- **只是不想同步它，容器里看得见没关系**：映射父目录，在任务的「排除规则」里写 `private/` 或者 `private`，rsync 会跳过。缺点是它在目录浏览器里仍然可见，误操作还是选得到。
+
+顺带一句：`excludes` 里的写法是 rsync 的规则，`private/` 匹配任意层级下叫 `private` 的目录，`*.tmp` 匹配后缀，写多个用空格隔开。
+
 ## 同步哪些目录
 
 默认把宿主机的 `./data` 挂到容器的 `/data`，任务里写 `/data` 或子目录即可。要同步多个真实目录，在 `docker-compose.yml` 里多挂几行，任务里用容器路径引用：
@@ -342,7 +367,8 @@ Connection closed by invalid user sync
 | `SYNC_USER` | `lansync` | 同步专用账号，只能密钥登录。**别改成 `sync`**：Alpine 镜像自带同名系统账号（家目录 `/sbin`、账号锁定），sshd 会直接判 `account is locked` 拒绝登录 |
 | `PUID` / `PGID` | `1000` | 落盘文件属主，与宿主机用户一致 |
 | `TZ` | `Asia/Shanghai` | 时区，影响日志时间 |
-| `BROWSE_ROOTS` | `/data` | 目录浏览器能看的位置，多个用空格分开 |
+| `BROWSE_ROOTS` | `/data` | 目录浏览器额外允许的位置，多个用空格分开 |
+| `BROWSE_AUTO` | `1` | 自动把容器里的挂载点都列进目录浏览器；设 `0` 只保留 `BROWSE_ROOTS` |
 
 任务级的参数（间隔、排除规则、限速、镜像删除、是否启用）都在网页里配。
 

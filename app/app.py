@@ -22,7 +22,7 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-APP_VERSION = "2.17.0"
+APP_VERSION = "2.18.0"
 CONFIG_DIR = Path(os.environ.get("CONFIG_DIR", "/config"))
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
 SSH_DIR = Path(os.environ.get("SSH_DIR", "/ssh"))
@@ -233,15 +233,59 @@ def log_line(task_id, text):
 
 
 # ---------------------------------------------------------------- 目录浏览
+_MOUNT_SKIP_PREFIX = ("/proc", "/sys", "/dev", "/run", "/etc", "/usr", "/lib",
+                      "/bin", "/sbin", "/var/run", "/var/lib")
+
+
+def _mount_roots():
+    """容器里 bind mount 进来的目录，从 /proc/self/mounts 里捡出来当浏览根。
+
+    这样 compose 里多加几个 volumes，目录浏览器就自动能看到，不用去改 BROWSE_ROOTS。
+    """
+    found = []
+    skip_exact = {"/", str(CONFIG_DIR), str(SSH_DIR), str(WEB_ROOT), str(LOG_DIR)}
+    try:
+        for line in Path("/proc/self/mounts").read_text("utf-8", "ignore").splitlines():
+            parts = line.split()
+            if len(parts) < 3:
+                continue
+            mp = parts[1].replace("\\040", " ")
+            if mp in skip_exact or mp.startswith(_MOUNT_SKIP_PREFIX):
+                continue
+            p = Path(mp)
+            try:
+                if not p.is_dir():
+                    continue
+            except Exception:
+                continue
+            found.append(p)
+    except Exception:
+        pass
+    return found
+
+
 def _browse_roots():
-    raw = os.environ.get("BROWSE_ROOTS") or str(DATA_DIR)
     roots = []
-    for item in raw.split():
+    for item in (os.environ.get("BROWSE_ROOTS") or str(DATA_DIR)).split():
         try:
             roots.append(Path(item).resolve())
         except Exception:
             pass
-    return roots or [Path("/data")]
+    if os.environ.get("BROWSE_AUTO", "1") != "0":
+        roots.extend(_mount_roots())
+    # 去掉重复和被上层目录覆盖的（上层能点到，下层就不用单独列）
+    out = []
+    for r in roots:
+        try:
+            if not r.is_dir():
+                continue
+        except Exception:
+            continue
+        if any(r == o or o in r.parents for o in out):
+            continue
+        out = [o for o in out if r not in o.parents]
+        out.append(r)
+    return out[:8] or [Path("/data")]
 
 
 def browse_path(raw):
@@ -274,6 +318,7 @@ def browse_list(raw):
         "ok": True,
         "path": str(d),
         "root": str(root),
+        "roots": [str(r) for r in _browse_roots()],
         "parent": str(d.parent) if d != root else "",
         "writable": os.access(d, os.W_OK),
         "dirs": dirs,
@@ -1704,6 +1749,7 @@ def snapshot():
         "retry_times": retry_cfg()[0],
         "retry_delay": retry_cfg()[1],
         "data_dir": str(DATA_DIR),
+        "browse_roots": [str(r) for r in _browse_roots()],
     }
 
 
