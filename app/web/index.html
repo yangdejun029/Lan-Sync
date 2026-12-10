@@ -200,6 +200,14 @@
     <h3 id="mTitle">新建同步任务</h3>
     <label class="field"><span>任务名</span><input id="fName" placeholder="例如：照片备份"></label>
     <label class="field"><span>本机目录（容器内路径，默认挂载点 /data）</span><input id="fSrc" placeholder="/data/photos"></label>
+    <label class="field"><span>同步方向</span>
+      <select id="fDir" onchange="onDirChange()">
+        <option value="push">推送：本机 → 对方（备份过去）</option>
+        <option value="pull">拉取：对方 → 本机（取回到本地）</option>
+        <option value="both">双向：两边互相合并（不删除文件）</option>
+      </select>
+    </label>
+    <div class="hint" id="dirHint" style="margin:-6px 0 12px"></div>
     <label class="field"><span>目标设备</span><select id="fPeer"></select></label>
     <label class="field"><span>对方目录（留空则与源目录相同）</span><input id="fDst" placeholder="/data/photos"></label>
     <label class="field"><span>检查间隔（秒）</span><input id="fInt" value="300"></label>
@@ -287,7 +295,7 @@ async function refresh(){
           <button class="btn" onclick="openTask('${t.id}')">编辑</button>
           <button class="btn danger" onclick="delTask('${t.id}')">删除</button>
         </span></div>
-      <div class="s">${esc(t.src)} → ${esc(peer?peer.name:'已失效的设备')}${peer?':'+esc(t.dst||t.src):''} · 每 ${t.interval}s · ${t.delete?'镜像模式':'只增不删'}</div>
+      <div class="s">${esc(t.src)} → ${esc(peer?peer.name:'已失效的设备')}${peer?':'+esc(t.dst||t.src):''} · 每 ${t.interval}s · ${dirLabel(t)}</div>
       <div class="s">上次：${fmtTime(t.last_run)} · ${t.last_files||0} 个文件 / ${t.last_size||'0'}${t.last_code && t.last_code!==0 && t.last_code!==24 ? ' · 退出码 '+t.last_code : ''}</div>
     </div>`;
   }).join('') : '<div class="empty">还没有任务，点右上角新建一个</div>';
@@ -318,18 +326,47 @@ function openTask(id){
   $('fInt').value = t?t.interval:300;
   $('fExc').value = t?t.excludes:'.DS_Store @eaDir ._*';
   $('fBw').value = t?(t.bwlimit||''):'';
+  $('fDir').value = t ? (t.direction || 'push') : 'push';
   $('fDel').checked = !!(t&&t.delete);
   $('fOn').checked = t ? !!t.enabled : true;
+  onDirChange();
   if (t) $('fPeer').value = t.peer_id;
   $('mask').classList.add('on');
 }
 function closeModal(){ $('mask').classList.remove('on'); }
+
+function dirLabel(t){
+  const d = t.direction || 'push';
+  if (d === 'pull') return '拉取 · 只增不删';
+  if (d === 'both') return '双向合并';
+  return t.delete ? '推送 · 镜像删除' : '推送 · 只增不删';
+}
+
+function onDirChange(){
+  const d = $('fDir').value;
+  const del = $('fDel');
+  const hints = {
+    push: '本机是源。对方严格跟随本机，本机删了对方也删（只有勾了下面那项才会删）。',
+    pull: '本机是目标，从对方把文件拉回来。适合「从 NAS 把东西取到另一台」。',
+    both: '两边互相同步：只传更新的版本，绝不删除文件；被覆盖的旧版本自动留档到 .lan-sync-archive/<时间>，默认保留 7 天。'
+  };
+  $('dirHint').textContent = hints[d] || '';
+  if (d === 'both'){
+    del.checked = false;
+    del.disabled = true;
+    del.parentElement.style.opacity = .45;
+  } else {
+    del.disabled = false;
+    del.parentElement.style.opacity = 1;
+  }
+}
 async function saveTask(){
   const task = {
     id: editing, name: $('fName').value.trim(), src: $('fSrc').value.trim(),
     dst: $('fDst').value.trim(), peer_id: $('fPeer').value,
     interval: parseInt($('fInt').value||'300',10), excludes: $('fExc').value,
     bwlimit: $('fBw').value.trim(), delete: $('fDel').checked, enabled: $('fOn').checked,
+    direction: $('fDir').value,
   };
   const r = await api('/api/tasks/save', {task});
   if (!r.ok) return toast(r.error || '保存失败');

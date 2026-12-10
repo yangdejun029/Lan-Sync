@@ -18,7 +18,7 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.2.0"
 CONFIG_DIR = Path(os.environ.get("CONFIG_DIR", "/config"))
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
 SSH_DIR = Path(os.environ.get("SSH_DIR", "/ssh"))
@@ -136,24 +136,82 @@ def log_line(task_id, text):
 
 
 # ---------------------------------------------------------------- 同步
-def build_rsync(task, peer):
-    src = task["src"]
-    dst = task.get("dst") or src
-    args = [
-        "rsync", "-a", "--numeric-ids", "--partial", "--human-readable", "--stats",
-        "--modify-window=2", "--exclude=.rsync-partial",
-    ]
-    if task.get("delete"):
-        args.append("--delete")
+ARCHIVE_NAME = ".lan-sync-archive"
+ARCHIVE_KEEP_DAYS = int(os.environ.get("ARCHIVE_KEEP_DAYS", "7"))
+DIRECTIONS = ("push", "pull", "both")
+
+
+def _opts(task):
+    o = ["rsync", "-a", "--numeric-ids", "--partial", "--human-readable", "--stats", "--modify-window=2",
+         "--exclude=.rsync-partial", f"--exclude={ARCHIVE_NAME}"]
     if task.get("bwlimit"):
-        args.append(f"--bwlimit={int(task['bwlimit'])}")
+        o.append(f"--bwlimit={int(task['bwlimit'])}")
     for pat in str(task.get("excludes", "")).split():
-        args.append(f"--exclude={pat}")
-    extra = str(task.get("extra", "")).split()
-    args += extra
+        o.append(f"--exclude={pat}")
+    o += str(task.get("extra", "")).split()
+    return o
+
+
+def build_commands(task, peer):
+    """按任务的方向生成一到两条 rsync 命令。
+
+    push —— 本机推到对方，可选 --delete（对方严格镜像本机）
+    pull —— 从对方拉回本机，可选 --delete（本机严格镜像对方）
+    both —— 双向合并：强制关掉 --delete，加 --update（新版本优先），
+            被覆盖的一方自动留档到 .lan-sync-archive/<时间戳>/
+    """
+    src = task["src"].rstrip("/")
+    dst = (task.get("dst") or task["src"]).rstrip("/")
+    direction = task.get("direction", "push")
     ssh_cmd = " ".join(ssh_prefix(peer))
-    args += ["-e", ssh_cmd, f"{src.rstrip('/')}/", f"{SYNC_USER}@{peer['host']}:{dst.rstrip('/')}/"]
-    return args
+    stamp = time.strftime("%Y-%m-%d_%H%M%S")
+    cmds = []
+
+    if direction in ("push", "both"):
+        o = _opts(task)
+        if direction == "push" and task.get("delete"):
+            o.append("--delete")
+        if direction == "both":
+            o += ["--update", "--backup", f"--backup-dir={ARCHIVE_NAME}/{stamp}"]
+        cmds.append((f"推送 {src} → {peer['name']}:{dst}",
+                     o + ["-e", ssh_cmd, f"{src}/", f"{SYNC_USER}@{peer['host']}:{dst}/"]))
+
+    if direction in ("pull", "both"):
+        o = _opts(task)
+        if direction == "pull" and task.get("delete"):
+            o.append("--delete")
+        if direction == "both":
+            o += ["--update", "--backup", f"--backup-dir={src}/{ARCHIVE_NAME}/{stamp}"]
+        cmds.append((f"拉取 {peer['name']}:{dst} → {src}",
+                     o + ["-e", ssh_cmd, f"{SYNC_USER}@{peer['host']}:{dst}/", f"{src}/"]))
+
+    return cmds
+
+
+def prune_archive(path, keep_days=ARCHIVE_KEEP_DAYS):
+    root = Path(path) / ARCHIVE_NAME
+    if not root.is_dir():
+        return
+    cutoff = time.time() - keep_days * 86400
+    for d in root.iterdir():
+        try:
+            if d.is_dir() and d.stat().st_mtime < cutoff:
+                import shutil
+                shutil.rmtree(d, ignore_errors=True)
+        except Exception:
+            pass
+
+
+def prune_remote(peer, dst):
+    """顺手清掉对方那边过期的冲突留档。失败不影响主流程。"""
+    root = f"{dst.rstrip('/')}/{ARCHIVE_NAME}"
+    try:
+        subprocess.run(ssh_prefix(peer) + [
+            f"{SYNC_USER}@{peer['host']}",
+            f'find "{root}" -mindepth 1 -maxdepth 1 -type d -mtime +{ARCHIVE_KEEP_DAYS} -exec rm -rf {{}} + 2>/dev/null; true'
+        ], capture_output=True, timeout=30)
+    except Exception:
+        pass
 
 
 def parse_stats(out):
@@ -188,29 +246,49 @@ def run_task(task_id, manual=False):
     status = task_status.setdefault(task_id, {})
     status.update({"state": "running", "started": time.time()})
     try:
+        direction = task.get("direction", "push")
         if not Path(task["src"]).is_dir():
-            raise RuntimeError(f"源目录不存在：{task['src']}")
-        args = build_rsync(task, peer)
-        log_line(task_id, f"开始：{task['src']} → {peer['name']}({peer['host']}:{task.get('dst') or task['src']})")
-        proc = subprocess.run(args, capture_output=True, text=True, timeout=int(task.get("timeout", 86400)))
-        out = (proc.stdout or "") + (proc.stderr or "")
-        files, size = parse_stats(out)
-        keep = [l for l in out.splitlines() if re.search(
-            r"transferred file size|regular files transferred|error|denied|failed|No space|Broken pipe", l, re.I)]
-        if keep:
-            log_line(task_id, "\n".join(keep))
-        ok = proc.returncode == 0 or proc.returncode == 24
+            raise RuntimeError(f"本机目录不存在：{task['src']}")
+        cmds = build_commands(task, peer)
+        if not cmds:
+            raise RuntimeError(f"方向配置不合法：{direction}")
+
+        total_files, total_size, last_code, ok = 0, "0", 0, True
+        for label, args in cmds:
+            log_line(task_id, f"开始：{label}")
+            proc = subprocess.run(args, capture_output=True, text=True, timeout=int(task.get("timeout", 86400)))
+            out = (proc.stdout or "") + (proc.stderr or "")
+            f1, s1 = parse_stats(out)
+            total_files += f1
+            last_code = proc.returncode
+            keep = [l for l in out.splitlines() if re.search(
+                r"transferred file size|regular files transferred|error|denied|failed|No space|Broken pipe", l, re.I)]
+            if keep:
+                log_line(task_id, "\n".join(keep))
+            if not (proc.returncode == 0 or proc.returncode == 24):
+                ok = False
+                log_line(task_id, f"  这一步失败，退出码 {proc.returncode}，后续步骤跳过")
+                break
+            if f1:
+                total_size = s1 if total_size in ("0",) else total_size
+
         with cfg_lock:
             task["last_run"] = time.time()
             task["last_result"] = "ok" if ok else "error"
-            task["last_files"] = files
-            task["last_size"] = size
-            task["last_code"] = proc.returncode
+            task["last_files"] = total_files
+            task["last_size"] = total_size
+            task["last_code"] = last_code
             save_config()
         status.update({"state": "ok" if ok else "error", "finished": time.time(),
-                       "files": files, "size": size, "code": proc.returncode})
-        log_line(task_id, f"结束：{'成功' if ok else '失败'}，本次传输 {files} 个文件 / {size} bytes（退出码 {proc.returncode}）")
-        return {"ok": ok, "files": files, "size": size, "code": proc.returncode}
+                       "files": total_files, "size": total_size, "code": last_code})
+        log_line(task_id, f"结束：{'成功' if ok else '失败'}，本次传输 {total_files} 个文件 / {total_size}（退出码 {last_code}）")
+
+        # 双向模式下顺手清理过期留档
+        if direction == "both":
+            prune_archive(task["src"])
+            prune_remote(peer, task.get("dst") or task["src"])
+
+        return {"ok": ok, "files": total_files, "size": total_size, "code": last_code}
     except subprocess.TimeoutExpired:
         log_line(task_id, "超时，已中断")
         status.update({"state": "error", "finished": time.time()})
@@ -479,19 +557,26 @@ class Handler(BaseHTTPRequestHandler):
                     old = next((x for x in cfg["tasks"] if x["id"] == t["id"]), None)
                     if not old:
                         return self.send_json({"ok": False, "error": "任务不存在"})
-                    old.update({k: t[k] for k in ("name", "src", "dst", "peer_id", "interval",
+                    old.update({k: t[k] for k in ("name", "src", "dst", "peer_id", "direction", "interval",
                                                   "excludes", "delete", "enabled", "bwlimit", "extra")
                                 if k in t})
+                    if old.get("direction") not in DIRECTIONS:
+                        old["direction"] = "push"
+                    if old["direction"] == "both":
+                        old["delete"] = False
                     task = old
                 else:
                     task = {
                         "id": new_id("t"), "name": t.get("name") or "未命名任务",
                         "src": t["src"], "dst": t.get("dst") or t["src"], "peer_id": t["peer_id"],
+                        "direction": t.get("direction") if t.get("direction") in DIRECTIONS else "push",
                         "interval": int(t.get("interval") or 300), "excludes": t.get("excludes", ""),
                         "delete": bool(t.get("delete")), "enabled": bool(t.get("enabled", True)),
                         "bwlimit": t.get("bwlimit", ""), "extra": t.get("extra", ""),
                         "last_run": 0, "last_result": "", "last_files": 0, "last_size": "0",
                     }
+                    if task["direction"] == "both":
+                        task["delete"] = False
                     cfg["tasks"].append(task)
                 save_config()
             return self.send_json({"ok": True, "task": task})
