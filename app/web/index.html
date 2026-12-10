@@ -410,6 +410,8 @@
     <label class="field"><span>排除规则（空格分隔）</span><input id="fExc" placeholder=".DS_Store @eaDir ._*"></label>
     <div class="switch" style="margin-bottom:10px"><input type="checkbox" id="fSkipTemp" checked onchange="$('fTempWrap').style.display=this.checked?'':'none'"><label for="fSkipTemp">跳过下载器没写完的文件（同步时不会把半截文件搬走）</label></div>
     <label class="field" id="fTempWrap"><span>不同步的扩展名（空格分隔，可加自己的）</span><input id="fTempPat" placeholder=".!qB .part .tmp .aria2"></label>
+    <div class="switch" style="margin-bottom:6px"><input type="checkbox" id="fResume"><label for="fResume">断点续传（中断后从上次停下的地方接着传）</label></div>
+    <div class="hint" style="margin:-2px 0 12px">跨公网或链路不稳时打开，几十 G 的文件断了不用从头再来。半截文件放在 <code>.rsync-partial</code> 目录里，完成才落到正式位置。局域网里开着也没坏处，只是每轮多几次 stat。</div>
     <div class="hint" style="margin:-6px 0 14px">内置已经挡住：qBittorrent 的 <code>.!qB</code>、uTorrent 的 <code>.!ut</code>、Transmission/Deluge 的 <code>.part</code>、aria2 的 <code>.aria2</code>、群晖 Download Station 的 <code>.downloading</code>，以及 <code>.tmp</code>。上面填的后缀会追加，只写 <code>.xxx</code> 也会自动当成 <code>*.xxx</code>。</div>
     <label class="field"><span>限速 KB/s（留空不限）</span><input id="fBw" placeholder=""></label>
     <div class="switch" style="margin-bottom:10px"><input type="checkbox" id="fDel"><label for="fDel">目标端严格镜像（源端删除的文件，对方也删）</label></div>
@@ -758,6 +760,7 @@ function openTask(id){
   $('fSkipTemp').checked = t ? (t.skip_temp !== false) : true;
   $('fTempPat').value = t ? (t.temp_patterns || '') : '';
   $('fTempWrap').style.display = $('fSkipTemp').checked ? '' : 'none';
+  $('fResume').checked = !!(t && t.resume);
   $('fDel').checked = !!(t&&t.delete);
   $('fOn').checked = t ? !!t.enabled : true;
   onDirChange();
@@ -1123,6 +1126,7 @@ async function saveTask(){
     keep_days: parseInt($('fKeepDays').value || '7', 10),
     skip_temp: $('fSkipTemp').checked,
     temp_patterns: $('fTempPat').value.trim(),
+    resume: $('fResume').checked,
   };
   const r = await api('/api/tasks/save', {task});
   if (!r.ok) return toast(r.error || '保存失败');

@@ -21,7 +21,7 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-APP_VERSION = "2.15.0"
+APP_VERSION = "2.16.0"
 CONFIG_DIR = Path(os.environ.get("CONFIG_DIR", "/config"))
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
 SSH_DIR = Path(os.environ.get("SSH_DIR", "/ssh"))
@@ -410,8 +410,15 @@ DIRECTIONS = ("push", "pull", "both")
 
 
 def _opts(task):
-    o = ["rsync", "-a", "--numeric-ids", "--partial", "--human-readable", "--stats", "--modify-window=2",
+    o = ["rsync", "-a", "--numeric-ids", "--human-readable", "--stats", "--modify-window=2",
          "--exclude=.rsync-partial", f"--exclude={ARCHIVE_NAME}"]
+    # 断点续传：--partial 只在"整次运行被打断"时保留半截文件，且留在目标目录里跟正常文件混着；
+    # --partial-dir 把半截文件放进独立的 .rsync-partial 目录，下一轮能精确接着上次的字节继续传。
+    # 局域网里差别不大，跨公网/易断链路才有意义，所以默认关。
+    if task.get("resume"):
+        o += ["--partial-dir=.rsync-partial"]
+    else:
+        o.append("--partial")
     if cfg.get("progress_enabled", True):
         o += ["--info=progress2", "--no-inc-recursive"]
     if task.get("bwlimit"):
@@ -1742,7 +1749,7 @@ class Handler(BaseHTTPRequestHandler):
                         return self.send_json({"ok": False, "error": "任务不存在"})
                     old.update({k: t[k] for k in ("name", "src", "dst", "peer_id", "direction", "interval",
                                                   "excludes", "delete", "enabled", "bwlimit", "extra",
-                                                  "keep_versions", "keep_days", "skip_temp", "temp_patterns")
+                                                  "keep_versions", "keep_days", "skip_temp", "temp_patterns", "resume")
                                 if k in t})
                     if old.get("direction") not in DIRECTIONS:
                         old["direction"] = "push"
@@ -1758,6 +1765,7 @@ class Handler(BaseHTTPRequestHandler):
                         "delete": bool(t.get("delete")), "enabled": bool(t.get("enabled", True)),
                         "keep_versions": bool(t.get("keep_versions")),
                         "skip_temp": bool(t.get("skip_temp", DEFAULT_SKIP_TEMP)),
+                        "resume": bool(t.get("resume")),
                         "temp_patterns": t.get("temp_patterns", ""),
                         "keep_days": int(t.get("keep_days") or ARCHIVE_KEEP_DAYS),
                         "bwlimit": t.get("bwlimit", ""), "extra": t.get("extra", ""),
