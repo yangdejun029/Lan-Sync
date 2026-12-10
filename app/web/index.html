@@ -267,6 +267,9 @@
     </label>
     <label class="field"><span>检查间隔（秒）</span><input id="fInt" value="300"></label>
     <label class="field"><span>排除规则（空格分隔）</span><input id="fExc" placeholder=".DS_Store @eaDir ._*"></label>
+    <div class="switch" style="margin-bottom:10px"><input type="checkbox" id="fSkipTemp" checked onchange="$('fTempWrap').style.display=this.checked?'':'none'"><label for="fSkipTemp">跳过下载器没写完的文件（同步时不会把半截文件搬走）</label></div>
+    <label class="field" id="fTempWrap"><span>不同步的扩展名（空格分隔，可加自己的）</span><input id="fTempPat" placeholder=".!qB .part .tmp .aria2"></label>
+    <div class="hint" style="margin:-6px 0 14px">内置已经挡住：qBittorrent 的 <code>.!qB</code>、uTorrent 的 <code>.!ut</code>、Transmission/Deluge 的 <code>.part</code>、aria2 的 <code>.aria2</code>、群晖 Download Station 的 <code>.downloading</code>，以及 <code>.tmp</code>。上面填的后缀会追加，只写 <code>.xxx</code> 也会自动当成 <code>*.xxx</code>。</div>
     <label class="field"><span>限速 KB/s（留空不限）</span><input id="fBw" placeholder=""></label>
     <div class="switch" style="margin-bottom:10px"><input type="checkbox" id="fDel"><label for="fDel">目标端严格镜像（源端删除的文件，对方也删）</label></div>
     <div class="switch" style="margin-bottom:10px"><input type="checkbox" id="fKeep" onchange="onKeepChange()"><label for="fKeep">保留历史版本（被覆盖或删除的文件留档，可随时翻回）</label></div>
@@ -492,6 +495,9 @@ function openTask(id){
   $('fKeep').checked = !!(t && t.keep_versions);
   $('fKeepDays').value = t ? (t.keep_days || 7) : 7;
   onKeepChange();
+  $('fSkipTemp').checked = t ? (t.skip_temp !== false) : true;
+  $('fTempPat').value = t ? (t.temp_patterns || '') : '';
+  $('fTempWrap').style.display = $('fSkipTemp').checked ? '' : 'none';
   $('fDel').checked = !!(t&&t.delete);
   $('fOn').checked = t ? !!t.enabled : true;
   onDirChange();
@@ -764,6 +770,8 @@ async function saveTask(){
     direction: $('fDir').value,
     keep_versions: $('fKeep').checked,
     keep_days: parseInt($('fKeepDays').value || '7', 10),
+    skip_temp: $('fSkipTemp').checked,
+    temp_patterns: $('fTempPat').value.trim(),
   };
   const r = await api('/api/tasks/save', {task});
   if (!r.ok) return toast(r.error || '保存失败');

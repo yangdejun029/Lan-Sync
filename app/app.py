@@ -20,7 +20,7 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-APP_VERSION = "2.10.0"
+APP_VERSION = "2.11.0"
 CONFIG_DIR = Path(os.environ.get("CONFIG_DIR", "/config"))
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
 SSH_DIR = Path(os.environ.get("SSH_DIR", "/ssh"))
@@ -336,6 +336,17 @@ def send_notify(text, title="lan-sync"):
 
 # ---------------------------------------------------------------- 同步
 ARCHIVE_NAME = ".lan-sync-archive"
+
+# 下载器写盘中的半截文件后缀。同步时默认跳过：否则一边还在下载，另一边已经把
+# 半截文件搬走并当成"完整文件"用，而且下一轮还会反复重传。
+TEMP_PATTERNS = [
+    "*.!qB", "*.!qB.*", "*.!ut", "*.!ut.*",      # qBittorrent / uTorrent
+    "*.part", "*.part.*",                         # Transmission / Deluge / 各类 .part
+    "*.partial", "*.aria2", "*.crdownload",       # aria2 / 浏览器
+    "*.downloading", "*.dl_tmp",                  # 群晖 Download Station / 迅雷
+    "*.tmp", "*.temp",
+]
+DEFAULT_SKIP_TEMP = True
 ARCHIVE_KEEP_DAYS = int(os.environ.get("ARCHIVE_KEEP_DAYS", "7"))
 DIRECTIONS = ("push", "pull", "both")
 
@@ -347,6 +358,11 @@ def _opts(task):
         o += ["--info=progress2", "--no-inc-recursive"]
     if task.get("bwlimit"):
         o.append(f"--bwlimit={int(task['bwlimit'])}")
+    if task.get("skip_temp", DEFAULT_SKIP_TEMP):
+        for pat in TEMP_PATTERNS:
+            o.append(f"--exclude={pat}")
+        for pat in str(task.get("temp_patterns", "")).replace(",", " ").split():
+            o.append(f"--exclude={pat}" if any(c in pat for c in "*?") else f"--exclude=*{pat}")
     for pat in str(task.get("excludes", "")).split():
         o.append(f"--exclude={pat}")
     o += str(task.get("extra", "")).split()
@@ -1446,7 +1462,7 @@ class Handler(BaseHTTPRequestHandler):
                         return self.send_json({"ok": False, "error": "任务不存在"})
                     old.update({k: t[k] for k in ("name", "src", "dst", "peer_id", "direction", "interval",
                                                   "excludes", "delete", "enabled", "bwlimit", "extra",
-                                                  "keep_versions", "keep_days")
+                                                  "keep_versions", "keep_days", "skip_temp", "temp_patterns")
                                 if k in t})
                     if old.get("direction") not in DIRECTIONS:
                         old["direction"] = "push"
@@ -1461,6 +1477,8 @@ class Handler(BaseHTTPRequestHandler):
                         "interval": int(t.get("interval") or 300), "excludes": t.get("excludes", ""),
                         "delete": bool(t.get("delete")), "enabled": bool(t.get("enabled", True)),
                         "keep_versions": bool(t.get("keep_versions")),
+                        "skip_temp": bool(t.get("skip_temp", DEFAULT_SKIP_TEMP)),
+                        "temp_patterns": t.get("temp_patterns", ""),
                         "keep_days": int(t.get("keep_days") or ARCHIVE_KEEP_DAYS),
                         "bwlimit": t.get("bwlimit", ""), "extra": t.get("extra", ""),
                         "last_run": 0, "last_result": "", "last_files": 0, "last_size": "0",
