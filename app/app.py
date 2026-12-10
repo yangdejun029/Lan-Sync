@@ -18,7 +18,7 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-APP_VERSION = "2.2.0"
+APP_VERSION = "2.3.0"
 CONFIG_DIR = Path(os.environ.get("CONFIG_DIR", "/config"))
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
 SSH_DIR = Path(os.environ.get("SSH_DIR", "/ssh"))
@@ -52,6 +52,7 @@ def default_config():
         "peers": [],
         "tasks": [],
         "incoming": [],
+        "notify": {"enabled": False, "webhook": "", "on": "fail"},
     }
 
 
@@ -135,6 +136,26 @@ def log_line(task_id, text):
         pass
 
 
+# ---------------------------------------------------------------- 通知
+def send_notify(text):
+    n = cfg.get("notify") or {}
+    if not n.get("enabled") or not str(n.get("webhook", "")).strip():
+        return False
+    url = str(n["webhook"]).strip()
+    payload = {"msg_type": "text", "content": {"text": text}}
+    if "feishu" not in url and "larksuite" not in url:
+        payload = {"text": text}
+    try:
+        req = urllib.request.Request(url, data=json.dumps(payload, ensure_ascii=False).encode(),
+                                     headers={"Content-Type": "application/json"})
+        urllib.request.urlopen(req, timeout=8).read()
+        log_line("system", "已发送同步通知")
+        return True
+    except Exception as e:
+        log_line("system", f"通知发送失败：{e}")
+        return False
+
+
 # ---------------------------------------------------------------- 同步
 ARCHIVE_NAME = ".lan-sync-archive"
 ARCHIVE_KEEP_DAYS = int(os.environ.get("ARCHIVE_KEEP_DAYS", "7"))
@@ -173,6 +194,8 @@ def build_commands(task, peer):
             o.append("--delete")
         if direction == "both":
             o += ["--update", "--backup", f"--backup-dir={ARCHIVE_NAME}/{stamp}"]
+        elif task.get("keep_versions"):
+            o += ["--backup", f"--backup-dir={ARCHIVE_NAME}/{stamp}"]
         cmds.append((f"推送 {src} → {peer['name']}:{dst}",
                      o + ["-e", ssh_cmd, f"{src}/", f"{SYNC_USER}@{peer['host']}:{dst}/"]))
 
@@ -182,6 +205,8 @@ def build_commands(task, peer):
             o.append("--delete")
         if direction == "both":
             o += ["--update", "--backup", f"--backup-dir={src}/{ARCHIVE_NAME}/{stamp}"]
+        elif task.get("keep_versions"):
+            o += ["--backup", f"--backup-dir={src}/{ARCHIVE_NAME}/{stamp}"]
         cmds.append((f"拉取 {peer['name']}:{dst} → {src}",
                      o + ["-e", ssh_cmd, f"{SYNC_USER}@{peer['host']}:{dst}/", f"{src}/"]))
 
@@ -202,13 +227,13 @@ def prune_archive(path, keep_days=ARCHIVE_KEEP_DAYS):
             pass
 
 
-def prune_remote(peer, dst):
+def prune_remote(peer, dst, keep_days=ARCHIVE_KEEP_DAYS):
     """顺手清掉对方那边过期的冲突留档。失败不影响主流程。"""
     root = f"{dst.rstrip('/')}/{ARCHIVE_NAME}"
     try:
         subprocess.run(ssh_prefix(peer) + [
             f"{SYNC_USER}@{peer['host']}",
-            f'find "{root}" -mindepth 1 -maxdepth 1 -type d -mtime +{ARCHIVE_KEEP_DAYS} -exec rm -rf {{}} + 2>/dev/null; true'
+            f'find "{root}" -mindepth 1 -maxdepth 1 -type d -mtime +{keep_days} -exec rm -rf {{}} + 2>/dev/null; true'
         ], capture_output=True, timeout=30)
     except Exception:
         pass
@@ -253,7 +278,7 @@ def run_task(task_id, manual=False):
         if not cmds:
             raise RuntimeError(f"方向配置不合法：{direction}")
 
-        total_files, total_size, last_code, ok = 0, "0", 0, True
+        total_files, total_size, last_code, ok, err = 0, "0", 0, True, ""
         for label, args in cmds:
             log_line(task_id, f"开始：{label}")
             proc = subprocess.run(args, capture_output=True, text=True, timeout=int(task.get("timeout", 86400)))
@@ -267,6 +292,7 @@ def run_task(task_id, manual=False):
                 log_line(task_id, "\n".join(keep))
             if not (proc.returncode == 0 or proc.returncode == 24):
                 ok = False
+                err = f"rsync 退出码 {proc.returncode}"
                 log_line(task_id, f"  这一步失败，退出码 {proc.returncode}，后续步骤跳过")
                 break
             if f1:
@@ -278,15 +304,29 @@ def run_task(task_id, manual=False):
             task["last_files"] = total_files
             task["last_size"] = total_size
             task["last_code"] = last_code
+            task["last_error"] = "" if ok else (err or "同步失败")
             save_config()
         status.update({"state": "ok" if ok else "error", "finished": time.time(),
                        "files": total_files, "size": total_size, "code": last_code})
         log_line(task_id, f"结束：{'成功' if ok else '失败'}，本次传输 {total_files} 个文件 / {total_size}（退出码 {last_code}）")
 
-        # 双向模式下顺手清理过期留档
-        if direction == "both":
-            prune_archive(task["src"])
-            prune_remote(peer, task.get("dst") or task["src"])
+        # 留档清理（双向模式或勾了历史版本）
+        if direction == "both" or task.get("keep_versions"):
+            keep = int(task.get("keep_days") or ARCHIVE_KEEP_DAYS)
+            prune_archive(task["src"], keep)
+            if direction in ("push", "both"):
+                prune_remote(peer, task.get("dst") or task["src"], keep)
+
+        # 通知：失败必发；成功按设置（all = 成功也发）
+        n = cfg.get("notify") or {}
+        if n.get("enabled") and (not ok or n.get("on") == "all"):
+            head = "✅ 同步成功" if ok else "❌ 同步失败"
+            body = (f"{head}\n设备：{cfg['node_name']}\n任务：{task.get('name')}\n"
+                    f"路径：{task['src']} ↔ {peer['name']}:{task.get('dst') or task['src']}\n"
+                    f"结果：{total_files} 个文件 / {total_size}\n时间：{time.strftime('%Y-%m-%d %H:%M')}")
+            if not ok and task.get("last_error"):
+                body += f"\n错误：{task['last_error']}"
+            send_notify(body)
 
         return {"ok": ok, "files": total_files, "size": total_size, "code": last_code}
     except subprocess.TimeoutExpired:
@@ -451,6 +491,7 @@ def snapshot():
         "tasks": cfg["tasks"],
         "incoming": cfg.get("incoming", []),
         "status": state,
+        "notify": cfg.get("notify", {}),
         "data_dir": str(DATA_DIR),
     }
 
@@ -558,7 +599,8 @@ class Handler(BaseHTTPRequestHandler):
                     if not old:
                         return self.send_json({"ok": False, "error": "任务不存在"})
                     old.update({k: t[k] for k in ("name", "src", "dst", "peer_id", "direction", "interval",
-                                                  "excludes", "delete", "enabled", "bwlimit", "extra")
+                                                  "excludes", "delete", "enabled", "bwlimit", "extra",
+                                                  "keep_versions", "keep_days")
                                 if k in t})
                     if old.get("direction") not in DIRECTIONS:
                         old["direction"] = "push"
@@ -572,6 +614,8 @@ class Handler(BaseHTTPRequestHandler):
                         "direction": t.get("direction") if t.get("direction") in DIRECTIONS else "push",
                         "interval": int(t.get("interval") or 300), "excludes": t.get("excludes", ""),
                         "delete": bool(t.get("delete")), "enabled": bool(t.get("enabled", True)),
+                        "keep_versions": bool(t.get("keep_versions")),
+                        "keep_days": int(t.get("keep_days") or ARCHIVE_KEEP_DAYS),
                         "bwlimit": t.get("bwlimit", ""), "extra": t.get("extra", ""),
                         "last_run": 0, "last_result": "", "last_files": 0, "last_size": "0",
                     }
@@ -603,10 +647,23 @@ class Handler(BaseHTTPRequestHandler):
                         sshd_ctl("start" if want else "stop")
                 if d.get("pair_code"):
                     cfg["pair_code"] = re.sub(r"\D", "", str(d["pair_code"]))[:8] or cfg["pair_code"]
+                if isinstance(d.get("notify"), dict):
+                    n = cfg.setdefault("notify", {})
+                    nn = d["notify"]
+                    if "enabled" in nn:
+                        n["enabled"] = bool(nn["enabled"])
+                    if "webhook" in nn:
+                        n["webhook"] = str(nn["webhook"]).strip()[:500]
+                    if nn.get("on") in ("fail", "all"):
+                        n["on"] = nn["on"]
                 if d.get("new_pair_code"):
                     cfg["pair_code"] = "".join(secrets.choice("0123456789") for _ in range(6))
                 save_config()
             return self.send_json({"ok": True, "state": snapshot()})
+
+        if p == "/api/notify/test":
+            ok = send_notify(f"🔔 lan-sync 测试消息\n设备：{cfg['node_name']}\n收到说明通知配置可用。")
+            return self.send_json({"ok": ok, "error": "" if ok else "发送失败，检查 webhook 地址和开关"})
 
         if p == "/api/keys/regenerate":
             try:

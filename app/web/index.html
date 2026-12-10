@@ -179,6 +179,24 @@
       </div>
     </div>
     <div class="card">
+      <h3>同步通知</h3>
+      <div class="switch" style="margin-bottom:14px">
+        <input type="checkbox" id="setNotify"><label for="setNotify">开启同步结果通知（飞书群机器人 / 通用 Webhook）</label>
+      </div>
+      <label class="field"><span>Webhook 地址</span><input id="setHook" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/xxxx"></label>
+      <label class="field"><span>通知范围</span>
+        <select id="setNotifyOn">
+          <option value="fail">只在失败时通知</option>
+          <option value="all">每轮同步都通知</option>
+        </select>
+      </label>
+      <div class="row">
+        <button class="btn primary" onclick="saveNotify()">保存</button>
+        <button class="btn" onclick="testNotify()">发送测试消息</button>
+      </div>
+      <div class="hint">飞书群 → 设置 → 群机器人 → 添加自定义机器人，复制 webhook 地址即可。</div>
+    </div>
+    <div class="card">
       <h3>本机公钥</h3>
       <div class="mono" id="setPub">—</div>
       <div class="row" style="margin-top:10px">
@@ -214,6 +232,8 @@
     <label class="field"><span>排除规则（空格分隔）</span><input id="fExc" placeholder=".DS_Store @eaDir ._*"></label>
     <label class="field"><span>限速 KB/s（留空不限）</span><input id="fBw" placeholder=""></label>
     <div class="switch" style="margin-bottom:10px"><input type="checkbox" id="fDel"><label for="fDel">目标端严格镜像（源端删除的文件，对方也删）</label></div>
+    <div class="switch" style="margin-bottom:10px"><input type="checkbox" id="fKeep" onchange="onKeepChange()"><label for="fKeep">保留历史版本（被覆盖或删除的文件留档，可随时翻回）</label></div>
+    <label class="field" id="fKeepDaysWrap" style="display:none"><span>留档保留天数</span><input id="fKeepDays" value="7"></label>
     <div class="switch" style="margin-bottom:18px"><input type="checkbox" id="fOn" checked><label for="fOn">启用</label></div>
     <div class="row" style="justify-content:flex-end">
       <button class="btn" onclick="closeModal()">取消</button>
@@ -254,6 +274,10 @@ async function refresh(){
   $('setPub').textContent = S.pubkey || '—';
   if (document.activeElement !== $('setName')) $('setName').value = S.node_name;
   $('setRecv').checked = !!S.allow_receive;
+  const nf = S.notify || {};
+  if (document.activeElement !== $('setHook')) $('setHook').value = nf.webhook || '';
+  $('setNotify').checked = !!nf.enabled;
+  $('setNotifyOn').value = nf.on || 'fail';
 
   const peers = S.peers || [];
   $('peerCount').textContent = peers.length;
@@ -295,7 +319,7 @@ async function refresh(){
           <button class="btn" onclick="openTask('${t.id}')">编辑</button>
           <button class="btn danger" onclick="delTask('${t.id}')">删除</button>
         </span></div>
-      <div class="s">${esc(t.src)} → ${esc(peer?peer.name:'已失效的设备')}${peer?':'+esc(t.dst||t.src):''} · 每 ${t.interval}s · ${dirLabel(t)}</div>
+      <div class="s">${esc(t.src)} → ${esc(peer?peer.name:'已失效的设备')}${peer?':'+esc(t.dst||t.src):''} · 每 ${t.interval}s · ${dirLabel(t)}${t.keep_versions?' · 留档 '+ (t.keep_days||7) +' 天':''}</div>
       <div class="s">上次：${fmtTime(t.last_run)} · ${t.last_files||0} 个文件 / ${t.last_size||'0'}${t.last_code && t.last_code!==0 && t.last_code!==24 ? ' · 退出码 '+t.last_code : ''}</div>
     </div>`;
   }).join('') : '<div class="empty">还没有任务，点右上角新建一个</div>';
@@ -327,6 +351,9 @@ function openTask(id){
   $('fExc').value = t?t.excludes:'.DS_Store @eaDir ._*';
   $('fBw').value = t?(t.bwlimit||''):'';
   $('fDir').value = t ? (t.direction || 'push') : 'push';
+  $('fKeep').checked = !!(t && t.keep_versions);
+  $('fKeepDays').value = t ? (t.keep_days || 7) : 7;
+  onKeepChange();
   $('fDel').checked = !!(t&&t.delete);
   $('fOn').checked = t ? !!t.enabled : true;
   onDirChange();
@@ -340,6 +367,21 @@ function dirLabel(t){
   if (d === 'pull') return '拉取 · 只增不删';
   if (d === 'both') return '双向合并';
   return t.delete ? '推送 · 镜像删除' : '推送 · 只增不删';
+}
+
+function onKeepChange(){
+  $('fKeepDaysWrap').style.display = $('fKeep').checked ? 'block' : 'none';
+}
+
+async function saveNotify(){
+  const r = await api('/api/settings', {notify: {
+    enabled: $('setNotify').checked, webhook: $('setHook').value.trim(), on: $('setNotifyOn').value
+  }});
+  toast(r.ok ? '已保存' : '保存失败'); refresh();
+}
+async function testNotify(){
+  const r = await api('/api/notify/test', {});
+  toast(r.ok ? '测试消息已发送' : (r.error || '发送失败'));
 }
 
 function onDirChange(){
@@ -367,6 +409,8 @@ async function saveTask(){
     interval: parseInt($('fInt').value||'300',10), excludes: $('fExc').value,
     bwlimit: $('fBw').value.trim(), delete: $('fDel').checked, enabled: $('fOn').checked,
     direction: $('fDir').value,
+    keep_versions: $('fKeep').checked,
+    keep_days: parseInt($('fKeepDays').value || '7', 10),
   };
   const r = await api('/api/tasks/save', {task});
   if (!r.ok) return toast(r.error || '保存失败');
