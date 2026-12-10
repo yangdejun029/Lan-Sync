@@ -277,6 +277,10 @@
     <h3>连接诊断</h3>
     <div class="hint" id="diagSub" style="margin:0 0 12px">正在逐项检查…</div>
     <div id="diagBody" style="max-height:340px;overflow:auto"></div>
+    <div class="row" id="diagRepair" style="display:none;margin-top:14px;gap:8px;align-items:state">
+      <input id="diagCode" placeholder="对方「概览」页的 6 位配对码" style="flex:1">
+      <button class="btn primary" onclick="diagRepair()" style="white-space:nowrap">重新推送公钥</button>
+    </div>
     <div class="row" style="justify-content:flex-end;margin-top:16px;gap:8px">
       <button class="btn" id="diagFix" style="display:none" onclick="diagFixHost()">重置对方指纹</button>
       <button class="btn" onclick="document.getElementById('diagMask').classList.remove('on')">关闭</button>
@@ -495,9 +499,20 @@ async function diagTask(id){
       <div style="flex:1">
         <div>${esc(x.name)}</div>
         ${x.detail?`<div class="hint" style="margin:2px 0 0">${esc(x.detail)}</div>`:''}
+        ${(!x.ok && x.fix)?`<div class="hint" style="margin:2px 0 0;color:var(--red)">${esc(x.fix)}</div>`:''}
       </div>
     </div>`).join('') + (r.hint ? `<div class="hint" style="margin:12px 0 0;color:var(--red)">${esc(r.hint)}</div>` : '');
   $('diagFix').style.display = (r.kind === 'hostkey') ? '' : 'none';
+  $('diagRepair').style.display = (r.need_repair || r.kind === 'auth') ? '' : 'none';
+}
+
+async function diagRepair(){
+  const code = $('diagCode').value.trim();
+  if (!code) return toast('先填对方概览页上的配对码');
+  toast('正在重新推送公钥…');
+  const r = await api('/api/peers/repair', {id: diagPeerId, code});
+  if (r.ok){ toast('成功，链路已通'); $('diagRepair').style.display='none'; $('diagCode').value=''; refresh(); }
+  else toast(r.error || '还是不行');
 }
 
 async function diagFixHost(){

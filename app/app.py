@@ -20,7 +20,7 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-APP_VERSION = "2.6.2"
+APP_VERSION = "2.7.0"
 CONFIG_DIR = Path(os.environ.get("CONFIG_DIR", "/config"))
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
 SSH_DIR = Path(os.environ.get("SSH_DIR", "/ssh"))
@@ -348,9 +348,10 @@ def diagnose_task(task_id):
         return {"ok": False, "error": "任务或对端不存在", "steps": []}
 
     steps = []
+    need_repair = {"v": False}
 
-    def add(name, ok, detail=""):
-        steps.append({"name": name, "ok": bool(ok), "detail": str(detail)[:400]})
+    def add(name, ok, detail="", fix=""):
+        steps.append({"name": name, "ok": bool(ok), "detail": str(detail)[:400], "fix": str(fix)[:300]})
         return ok
 
     src = task["src"].rstrip("/")
@@ -359,6 +360,39 @@ def diagnose_task(task_id):
     add("本机目录存在", Path(src).is_dir(), src)
 
     host, port = peer["host"], int(peer.get("port", SSH_PORT))
+    wp = int(peer.get("web_port") or WEB_PORT)
+    base = f"http://{host}:{wp}"
+    try:
+        st = http_json(base + "/api/state", timeout=5)
+        add("对端控制台可访问", True, f"版本 {st.get('version','?')} · {st.get('node_name','')}")
+        names = [i.get("name") for i in (st.get("incoming") or [])]
+        got = cfg.get("node_name") in names
+        add("对端配对名单里有本机", got,
+            "对端的「允许推数据到本机的设备」里有本机" if got
+            else f"名单里没有这个名字（现有：{'、'.join(names) if names else '空'}）"
+                 "——设备名会随容器重建而变，以公钥指纹为准")
+        my_fp = key_fingerprint(pubkey())
+        try:
+            pf = http_json(base + "/api/keys/fps", {}, timeout=6)
+            peer_fps = [k.get("fp") for k in (pf.get("keys") or [])]
+            same = my_fp in peer_fps
+            if not same:
+                need_repair["v"] = True
+            add("对端公钥与本机一致", same,
+                f"本机 {my_fp}，对端 {len(peer_fps)} 个公钥" + ("" if same else "，没有匹配的"),
+                "" if same else "点下面「重新推送公钥」；如果本机最近点过「重新生成密钥对」，也要重推")
+        except Exception:
+            pass
+        try:
+            sc = http_json(base + "/api/selfcheck", {}, timeout=8)
+            bad = [x["name"] for x in (sc.get("items") or []) if not x["ok"]]
+            add("对端目录已挂到宿主机", not bad, "正常" if not bad else "未通过：" + "；".join(bad),
+                "" if not bad else "对端 compose 里补上 /config、/ssh 的 volumes 映射")
+        except Exception:
+            pass
+    except Exception as e:
+        add("对端控制台可访问", False, f"{base} 打不开（{e}）")
+
     try:
         socket.setdefaulttimeout(5)
         with socket.create_connection((host, port), timeout=5):
@@ -377,7 +411,8 @@ def diagnose_task(task_id):
     add("SSH 免密钥登录", authed, raw.splitlines()[-1] if raw else f"退出码 {p.returncode}")
     if not authed:
         kind, hint = _classify_ssh_error(raw)
-        return {"ok": False, "steps": steps, "hint": hint, "kind": kind}
+        return {"ok": False, "steps": steps, "hint": hint, "kind": kind,
+                "need_repair": True if kind == "auth" else need_repair["v"]}
 
     remote_dir = dst if direction in ("push", "both") else src
     q = subprocess.run(ssh_prefix(peer) + [
@@ -390,7 +425,7 @@ def diagnose_task(task_id):
     add("对端目录存在", exists, remote_dir if exists else f"{remote_dir}（不存在，推送时会自动建，但父目录必须在）")
     if exists:
         add("对端目录可写", "W" in out, "可写" if "W" in out else "只读，检查 PUID/PGID 与宿主机权限")
-    return {"ok": all(x["ok"] for x in steps), "steps": steps}
+    return {"ok": all(x["ok"] for x in steps), "steps": steps, "need_repair": need_repair["v"]}
 
 
 def _mount_points():
@@ -436,6 +471,34 @@ def selfcheck():
         "看容器日志，或执行 docker compose restart")
     return {"ok": all(x["ok"] for x in items), "items": items, "version": APP_VERSION,
             "node_name": cfg.get("node_name", "")}
+
+
+def repair_peer(peer_id, code):
+    """重推公钥 + 让对端立刻生效 + 复测登录，专治 Permission denied。"""
+    with cfg_lock:
+        peer = next((p for p in cfg.get("peers", []) if p["id"] == peer_id), None)
+    if not peer:
+        return {"ok": False, "error": "对端不存在"}
+    base = f"http://{peer['host']}:{int(peer.get('web_port') or WEB_PORT)}"
+    try:
+        resp = http_json(base + "/api/pair_request",
+                         {"code": str(code).strip(), "pubkey": pubkey(),
+                          "from_name": cfg["node_name"]}, timeout=10)
+    except Exception as e:
+        return {"ok": False, "error": f"连不上对端控制台：{e}"}
+    if not resp.get("ok"):
+        return {"ok": False, "error": resp.get("error") or "对端拒绝了配对（配对码对不对？）"}
+    try:
+        http_json(base + "/api/keys/apply", {}, timeout=8)
+    except Exception:
+        pass
+    ok = peer_online(peer)
+    with cfg_lock:
+        peer["online"] = ok
+        save_config()
+    log_line("system", f"重新推送公钥到 {peer['name']}：{'成功' if ok else '公钥已送达但登录仍被拒'}")
+    return {"ok": ok, "online": ok,
+            "error": "" if ok else "公钥已送到对端，但对端 sshd 仍不认。对端可能拿的是旧版本（需重启）"}
 
 
 def forget_host(peer_id):
@@ -678,6 +741,28 @@ def pair_with(host, code, web_port=WEB_PORT):
 SSH_HOME = Path(os.environ.get("SSH_HOME", f"/home/{SYNC_USER}/.ssh"))
 
 
+def key_fingerprint(line):
+    """把一行公钥算成 SHA256:xxxx（和 ssh-keygen -lf 一致），不泄露公钥本身。"""
+    import base64
+    import hashlib
+    try:
+        parts = line.strip().split()
+        if len(parts) < 2:
+            return ""
+        blob = base64.b64decode(parts[1] + "==")
+        return "SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip("=")
+    except Exception:
+        return ""
+
+
+def authorized_fingerprints():
+    try:
+        lines = [l for l in AUTH_KEYS.read_text("utf-8").splitlines() if l.strip().startswith("ssh-")]
+    except Exception:
+        return []
+    return [{"fp": key_fingerprint(l), "comment": " ".join(l.split()[2:])[:60]} for l in lines]
+
+
 def apply_authorized_keys():
     """把 /ssh 里的公钥同步到 sshd 真正读取的位置。
 
@@ -874,6 +959,10 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 return self.send_json({"ok": False, "error": str(e), "steps": []})
 
+        if p == "/api/keys/fps":
+            fps = authorized_fingerprints()
+            return self.send_json({"ok": True, "keys": fps, "count": len(fps)})
+
         if p == "/api/selfcheck":
             try:
                 return self.send_json(selfcheck())
@@ -883,6 +972,12 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/api/keys/apply":
             ok = apply_authorized_keys()
             return self.send_json({"ok": ok, "error": "" if ok else "没有可用的公钥文件"})
+
+        if p == "/api/peers/repair":
+            try:
+                return self.send_json(repair_peer(d.get("id", ""), d.get("code", "")))
+            except Exception as e:
+                return self.send_json({"ok": False, "error": str(e)})
 
         if p == "/api/peers/forget_host":
             return self.send_json(forget_host(d.get("id", "")))
