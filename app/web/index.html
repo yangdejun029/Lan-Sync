@@ -289,11 +289,11 @@
     <div class="card">
       <h3>移动使用（两地搬机器）</h3>
       <div class="switch" style="margin-bottom:6px">
-        <input type="checkbox" id="setStartup"><label for="setStartup">开机即同步：插电开机后，一发现对端上线就先跑一轮</label>
+        <input type="checkbox" id="setStartup" onchange="saveMobile(true)"><label for="setStartup">开机即同步：插电开机后，一发现对端上线就先跑一轮</label>
       </div>
-      <label class="field" style="margin:8px 0 14px"><span>开机后等几秒再开始找对端（等网络起来）</span><input id="setStartDelay" value="15"></label>
+      <label class="field" style="margin:8px 0 14px"><span>开机后等几秒再开始找对端（等网络起来）</span><input id="setStartDelay" value="15" onchange="saveMobile(true)"></label>
       <div class="switch" style="margin-bottom:14px">
-        <input type="checkbox" id="setPortable"><label for="setPortable">便携模式：找不到对端时不报错、不刷日志、不发离线提醒，只显示「等待上线」</label>
+        <input type="checkbox" id="setPortable" onchange="saveMobile(true)"><label for="setPortable">便携模式：找不到对端时不报错、不刷日志、不发离线提醒，只显示「等待上线」</label>
       </div>
       <div class="hint">开机即同步会先探端口，连不上就按 10s / 20s / 30s / 60s 退避重试，连上立刻跑一轮，之后交回正常间隔。</div>
       <div class="row" style="margin-top:12px">
@@ -303,7 +303,7 @@
     <div class="card">
       <h3>登录保护</h3>
       <div class="switch" style="margin-bottom:12px">
-        <input type="checkbox" id="setAuth"><label for="setAuth">打开后访问控制台要先登录</label>
+        <input type="checkbox" id="setAuth" onchange="toggleAuthWarn()"><label for="setAuth">打开后访问控制台要先登录</label>
       </div>
       <label class="field"><span>用户名</span><input id="setAuthUser" value="admin" autocomplete="off"></label>
       <label class="field"><span>新密码（留空表示不修改，至少 4 位）</span><input id="setAuthPass" type="password" autocomplete="new-password" placeholder="不修改就留空"></label>
@@ -323,20 +323,21 @@
     </div>
     <div class="card">
       <h3>界面偏好</h3>
-      <div class="switch"><input type="checkbox" id="setBrowse"><label for="setBrowse">任务里显示「浏览」按钮（图形化选目录，不用手打路径）</label></div>
+      <div class="switch"><input type="checkbox" id="setBrowse" onchange="savePrefs()"><label for="setBrowse">任务里显示「浏览」按钮（图形化选目录，不用手打路径）</label></div>
       <div class="hint">纯界面辅助，不发网络请求、不改任何数据；关掉后只能手动输入路径。</div>
-      <div class="switch"><input type="checkbox" id="setDiag"><label for="setDiag">任务卡片上显示「诊断」按钮（连不上时一键定位原因）</label></div>
+      <div class="switch"><input type="checkbox" id="setDiag" onchange="savePrefs()"><label for="setDiag">任务卡片上显示「诊断」按钮（连不上时一键定位原因）</label></div>
       <div class="hint">只在你点它的时候跑，依次检查本机目录、对端端口、SSH 登录、对端目录是否存在且可写。</div>
-      <div class="switch"><input type="checkbox" id="setProgress"><label for="setProgress">同步任务显示进度条与百分比</label></div>
+      <div class="switch"><input type="checkbox" id="setProgress" onchange="savePrefs()"><label for="setProgress">同步任务显示进度条与百分比</label></div>
       <div class="hint">开启后 rsync 会额外输出进度（<code>--info=progress2</code>），任务卡片上能看到实时百分比、速度和剩余时间；关掉就只有"同步中"三个字。</div>
+      <div class="hint" style="margin-top:12px">这一栏改完立刻生效并保存，不用再点按钮。</div>
     </div>
     <div class="card">
       <h3>同步通知</h3>
       <div class="switch" style="margin-bottom:14px">
-        <input type="checkbox" id="setNotify"><label for="setNotify">开启同步结果通知</label>
+        <input type="checkbox" id="setNotify" onchange="saveNotifySilent()"><label for="setNotify">开启同步结果通知</label>
       </div>
       <label class="field"><span>通知范围</span>
-        <select id="setNotifyOn">
+        <select id="setNotifyOn" onchange="saveNotifySilent()">
           <option value="fail">只在失败时通知</option>
           <option value="all">每轮同步都通知</option>
         </select>
@@ -349,13 +350,13 @@
       </div>
       <div class="hint">微信没有官方的群机器人。想在微信里收到，用「企业微信群机器人」，或者 Server酱 / PushPlus（推到微信服务号）。同一条消息会发给下面所有启用的渠道。</div>
       <div class="switch" style="margin:14px 0 6px">
-        <input type="checkbox" id="setDone"><label for="setDone">同步跑完后提醒「可以关机带走了」</label>
+        <input type="checkbox" id="setDone" onchange="saveNotifySilent()"><label for="setDone">同步跑完后提醒「可以关机带走了」</label>
       </div>
-      <label class="field" style="margin:6px 0 14px"><span>安静多少分钟后才发（防止 rsync 还在收尾）</span><input id="setDoneIdle" value="3"></label>
+      <label class="field" style="margin:6px 0 14px"><span>安静多少分钟后才发（防止 rsync 还在收尾）</span><input id="setDoneIdle" value="3" onchange="saveNotifySilent()"></label>
       <div class="switch" style="margin:14px 0 10px">
-        <input type="checkbox" id="setOffline"><label for="setOffline">对端离线提醒（设备关机或掉线太久时提醒我）</label>
+        <input type="checkbox" id="setOffline" onchange="saveNotifySilent()"><label for="setOffline">对端离线提醒（设备关机或掉线太久时提醒我）</label>
       </div>
-      <label class="field"><span>连续离线超过多少小时提醒</span><input id="setOfflineHours" value="24"></label>
+      <label class="field"><span>连续离线超过多少小时提醒</span><input id="setOfflineHours" value="24" onchange="saveNotifySilent()"></label>
       <div class="row">
         <button class="btn primary" onclick="saveNotify()">保存开关与范围</button>
       </div>
@@ -568,10 +569,10 @@ async function refresh(){
   $('setProgress').checked = S.progress_enabled !== false;
   renderChanList();
   $('setStartup').checked = !!S.startup_sync;
-  $('setStartDelay').value = S.startup_delay || 15;
+  if (document.activeElement !== $('setStartDelay')) $('setStartDelay').value = S.startup_delay ?? 15;
   $('setPortable').checked = !!S.portable_mode;
   $('setDone').checked = !!nf.done_enabled;
-  $('setDoneIdle').value = nf.done_idle_min || 3;
+  if (document.activeElement !== $('setDoneIdle')) $('setDoneIdle').value = nf.done_idle_min || 3;
   const au = S.auth || {};
   $('setAuthUser').value = au.user || 'admin';
   if (document.activeElement !== $('setAuth')) $('setAuth').checked = !!au.enabled;
@@ -1011,11 +1012,36 @@ async function delChan(id){
   toast('已删除'); refresh();
 }
 
-async function saveMobile(){
+async function saveMobile(silent){
   const r = await api('/api/settings', {startup_sync: $('setStartup').checked,
                                         startup_delay: parseInt($('setStartDelay').value || '15', 10),
                                         portable_mode: $('setPortable').checked});
-  toast(r.ok ? '已保存' : '保存失败'); refresh();
+  if (!r.ok) return toast('保存失败');
+  toast(silent ? '已保存' : '已保存');
+  refresh();
+}
+async function savePrefs(){
+  const r = await api('/api/settings', {ui_browse: $('setBrowse').checked,
+                                        ui_diag: $('setDiag').checked,
+                                        progress_enabled: $('setProgress').checked});
+  toast(r.ok ? '已保存' : '保存失败');
+  refresh();
+}
+async function saveNotifySilent(){
+  const r = await api('/api/settings', {notify: {
+    enabled: $('setNotify').checked, on: $('setNotifyOn').value,
+    done_enabled: $('setDone').checked, done_idle_min: parseInt($('setDoneIdle').value || '3', 10),
+    offline_enabled: $('setOffline').checked, offline_hours: parseInt($('setOfflineHours').value || '24', 10)
+  }});
+  toast(r.ok ? '已保存' : '保存失败');
+  refresh();
+}
+async function toggleAuthWarn(){
+  if ($('setAuth').checked && !$('setAuthPass').value.trim()){
+    const hint = $('authHint');
+    hint.textContent = '要打开登录保护，请在上面的「新密码」里填一个密码（至少 4 位），再点保存。';
+  }
+  refresh();
 }
 async function saveAuth(){
   const pw = $('setAuthPass').value;
