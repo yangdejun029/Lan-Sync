@@ -242,14 +242,34 @@
       <div id="scanResult" style="margin-top:14px"></div>
     </div>
     <div class="card">
-      <h3>手动配对</h3>
+      <h3>配对（对方控制台能访问）</h3>
       <div class="row" style="align-items:flex-end">
-        <label class="field" style="flex:2;margin:0"><span>对方 IP</span><input id="pairIp" placeholder="192.168.1.23"></label>
+        <label class="field" style="flex:2;margin:0"><span>对方 IP / 域名</span><input id="pairIp" placeholder="192.168.1.23"></label>
         <label class="field" style="flex:1;margin:0"><span>控制台端口</span><input id="pairPort" value="18089"></label>
         <label class="field" style="flex:1;margin:0"><span>配对码</span><input id="pairCode" placeholder="6 位数字"></label>
         <button class="btn primary" style="margin-bottom:12px" onclick="pairManual()">配对</button>
       </div>
       <div class="hint">配对码在对方机器的「概览」页。配对成功后，本机就能把数据推给对方。</div>
+    </div>
+    <div class="card">
+      <h3>配对（对方只开了 SSH，控制台不通）</h3>
+      <div class="hint" style="margin-top:0">公网上一般只映射 SSH 端口，控制台 18089 是关着的，这时候自动配对连不上对方。两边各做一步就行，全程不用开控制台。</div>
+      <label class="field" style="margin-top:12px"><span>① 本机要连的对方：地址 / SSH 端口 / 备注名</span>
+        <div class="row" style="gap:8px">
+          <input id="mpHost" placeholder="nas-b.example.com 或 1.2.3.4" style="flex:2">
+          <input id="mpPort" value="19722" style="flex:1">
+          <input id="mpName" placeholder="备注名" style="flex:1">
+          <button class="btn" onclick="addPeerManual()" style="white-space:nowrap">添加</button>
+        </div>
+      </label>
+      <div class="hint" style="margin:-6px 0 16px">只在本机登记一条记录，不会去连对方，也不验证对端身份。所以第一次同步时请核对一下指纹（诊断里能看到）。</div>
+      <label class="field"><span>② 对方要连本机：把对方的公钥粘进来</span>
+        <input id="mkKey" placeholder="ssh-ed25519 AAAA... 在对方「设置 → 本机公钥」里复制">
+      </label>
+      <div class="row" style="margin-top:2px">
+        <button class="btn primary" onclick="trustKey()">信任这个公钥</button>
+      </div>
+      <div class="hint">粘进来就等于写进 authorized_keys，对方立刻能密钥登录本机（rsync 走的就是这条）。信任过的公钥会出现在下面「允许推数据到本机的设备」里，随时能移除。</div>
     </div>
     <div class="card">
       <h3>已配对的设备 <span class="pill gray">本机是「${'' }」的一方，下面都是对端</span></h3>
@@ -1271,6 +1291,29 @@ async function pairFromScan(ip, port, key){
   else toast('配对成功');
   refresh();
 }
+async function addPeerManual(){
+  const host = $('mpHost').value.trim();
+  if (!host) return toast('先填对方地址');
+  const r = await api('/api/peers/add_manual', {
+    host, name: $('mpName').value.trim(),
+    port: parseInt($('mpPort').value || '19722', 10)
+  });
+  if (!r.ok) return toast(r.error || '添加失败');
+  $('mpHost').value = ''; $('mpName').value = '';
+  toast('已添加，建任务时就能选到它');
+  refresh();
+}
+
+async function trustKey(){
+  const key = $('mkKey').value.trim();
+  if (!key) return toast('先把对方的公钥粘进来');
+  const r = await api('/api/keys/trust', {key});
+  if (!r.ok) return toast(r.error || '没有信任成功');
+  $('mkKey').value = '';
+  toast('已信任：' + r.fp.slice(0, 28));
+  refresh();
+}
+
 async function pairManual(){
   const host = $('pairIp').value.trim(), code = $('pairCode').value.trim();
   if (!host || !code) return toast('IP 和配对码都要填');

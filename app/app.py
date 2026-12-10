@@ -22,7 +22,7 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-APP_VERSION = "2.18.0"
+APP_VERSION = "2.19.0"
 CONFIG_DIR = Path(os.environ.get("CONFIG_DIR", "/config"))
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
 SSH_DIR = Path(os.environ.get("SSH_DIR", "/ssh"))
@@ -752,6 +752,7 @@ def diagnose_task(task_id):
 
     steps = []
     need_repair = {"v": False}
+    http_unreachable = False
 
     def add(name, ok, detail="", fix=""):
         steps.append({"name": name, "ok": bool(ok), "detail": str(detail)[:400], "fix": str(fix)[:300]})
@@ -797,6 +798,7 @@ def diagnose_task(task_id):
         if getattr(e, "code", None) == 403:
             add("对端控制台可访问", True, "对端只允许内网访问控制台，这项跳过（不影响同步）")
         else:
+            http_unreachable = True
             add("对端控制台可访问", False, f"{base} 打不开（{e}）")
 
     try:
@@ -814,6 +816,14 @@ def diagnose_task(task_id):
                        capture_output=True, text=True, timeout=30)
     raw = (p.stderr or "").strip()
     authed = p.returncode == 0 and "LAN_SYNC_OK" in (p.stdout or "")
+    if authed and http_unreachable:
+        # 公网上通常只映射 SSH，控制台根本不对外，这一项不该算失败
+        for it in steps:
+            if it.get("name") == "对端控制台可访问":
+                it["ok"] = True
+                it["detail"] = "对端控制台端口没开（只映射了 SSH 时会这样），不影响同步"
+                it["hint"] = ""
+                it["optional"] = True
     add("SSH 免密钥登录", authed, raw.splitlines()[-1] if raw else f"退出码 {p.returncode}")
     if not authed:
         kind, hint = _classify_ssh_error(raw)
@@ -2049,6 +2059,40 @@ class Handler(BaseHTTPRequestHandler):
 
         if p == "/api/peers/forget_host":
             return self.send_json(forget_host(d.get("id", "")))
+
+        if p == "/api/peers/add_manual":
+            host = str(d.get("host") or "").strip()
+            if not host:
+                return self.send_json({"ok": False, "error": "对端地址必须填"})
+            try:
+                port = int(d.get("port") or SSH_PORT)
+            except Exception:
+                port = SSH_PORT
+            name = str(d.get("name") or "").strip()[:40] or host
+            peer = {"id": new_id("p"), "name": name, "host": host, "port": port,
+                    "web_port": int(d.get("web_port") or WEB_PORT),
+                    "online": False, "checked": 0, "manual": True}
+            with cfg_lock:
+                cfg["peers"] = [x for x in cfg["peers"] if x.get("host") != host]
+                cfg["peers"].append(peer)
+                save_config()
+            log_line("system", f"手动添加设备 {name}（{host}:{port}），没有联系对端")
+            return self.send_json({"ok": True, "peer": peer})
+
+        if p == "/api/keys/trust":
+            key = str(d.get("key") or "").strip()
+            try:
+                add_authorized_key(key)
+            except Exception as e:
+                return self.send_json({"ok": False, "error": str(e)})
+            fp = key_fingerprint(key)
+            name = str(d.get("name") or "").strip()[:40] or f"手动信任 {fp[:16]}"
+            with cfg_lock:
+                cfg["incoming"] = [i for i in cfg.get("incoming", []) if i.get("name") != name]
+                cfg["incoming"].append({"name": name, "at": time.time(), "key": key, "manual": True})
+                save_config()
+            log_line("system", f"手动信任了一个公钥（{name}）：{fp}")
+            return self.send_json({"ok": True, "fp": fp})
 
         if p == "/api/peers/delete":
             with cfg_lock:
