@@ -20,7 +20,7 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-APP_VERSION = "2.8.0"
+APP_VERSION = "2.9.0"
 CONFIG_DIR = Path(os.environ.get("CONFIG_DIR", "/config"))
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
 SSH_DIR = Path(os.environ.get("SSH_DIR", "/ssh"))
@@ -41,6 +41,8 @@ cfg = {}
 running = {}          # task_id -> bool
 task_logs = {}        # task_id -> deque[str]
 task_status = {}      # task_id -> dict
+running_procs = {}    # task_id -> Popen，用于取消本轮
+cancel_requested = set()
 
 
 # ---------------------------------------------------------------- 配置
@@ -57,6 +59,7 @@ def default_config():
         "notify": {"enabled": False, "webhook": "", "on": "fail",
                    "offline_enabled": False, "offline_hours": 24},
         "ui_browse": True,
+        "progress_enabled": True,
         "ui_diag": True,
     }
 
@@ -228,6 +231,8 @@ DIRECTIONS = ("push", "pull", "both")
 def _opts(task):
     o = ["rsync", "-a", "--numeric-ids", "--partial", "--human-readable", "--stats", "--modify-window=2",
          "--exclude=.rsync-partial", f"--exclude={ARCHIVE_NAME}"]
+    if cfg.get("progress_enabled", True):
+        o += ["--info=progress2", "--no-inc-recursive"]
     if task.get("bwlimit"):
         o.append(f"--bwlimit={int(task['bwlimit'])}")
     for pat in str(task.get("excludes", "")).split():
@@ -300,6 +305,69 @@ def prune_remote(peer, dst, keep_days=ARCHIVE_KEEP_DAYS):
         ], capture_output=True, timeout=30)
     except Exception:
         pass
+
+
+PROGRESS_RE = re.compile(r"^\s*([\d,\.]+\s*[KMGT]?i?B?)?\s*(\d{1,3})%\s+([\d\.]+\s*[KMGT]?i?B/s)?", re.I)
+
+
+def parse_progress(text):
+    """把 rsync --info=progress2 的一行解析成结构化进度。"""
+    info = {}
+    m = re.search(r"(\d{1,3})%", text)
+    if m:
+        info["pct"] = min(100, int(m.group(1)))
+    m = re.search(r"to-chk=(\d+)/(\d+)", text)
+    if m:
+        left, total = int(m.group(1)), int(m.group(2))
+        info["files_total"] = total
+        info["files_done"] = max(0, total - left)
+    m = re.search(r"([\d\.]+\s*[KMGT]?i?B/s)", text)
+    if m:
+        info["speed"] = m.group(1).replace(" ", "")
+    m = re.search(r"(\d+:\d{2}:\d{2})", text)
+    if m:
+        info["eta"] = m.group(1)
+    return info
+
+
+def run_streaming(args, on_line=None, on_progress=None, timeout=86400, key=None):
+    """跑 rsync 并逐段读取输出；进度用 \r 刷新，必须自己切。"""
+    proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if key:
+        running_procs[key] = proc
+    fd = proc.stdout.fileno()
+    buf = b""
+    lines = []
+    deadline = time.time() + timeout
+    while True:
+        if time.time() > deadline:
+            proc.kill()
+            raise subprocess.TimeoutExpired(args, timeout)
+        chunk = os.read(fd, 16384)
+        if not chunk:
+            break
+        buf += chunk
+        while True:
+            i_cr, i_nl = buf.find(b"\r"), buf.find(b"\n")
+            cand = [i for i in (i_cr, i_nl) if i >= 0]
+            if not cand:
+                break
+            i = min(cand)
+            seg, buf = buf[:i], buf[i + 1:]
+            text = seg.decode("utf-8", "ignore").strip()
+            if not text:
+                continue
+            if "%" in text and ("xfr" in text or "to-chk" in text or "B/s" in text):
+                if on_progress:
+                    on_progress(parse_progress(text))
+            else:
+                lines.append(text)
+                if on_line:
+                    on_line(text)
+    rc = proc.wait()
+    if key:
+        running_procs.pop(key, None)
+    return rc, "\n".join(lines)
 
 
 def parse_stats(out):
@@ -685,33 +753,56 @@ def run_task(task_id, manual=False):
             raise RuntimeError(f"方向配置不合法：{direction}")
 
         total_files, total_size, last_code, ok, err = 0, "0", 0, True, ""
-        for label, args in cmds:
+        for step_no, (label, args) in enumerate(cmds, 1):
             log_line(task_id, f"开始：{label}")
-            proc = subprocess.run(args, capture_output=True, text=True, timeout=int(task.get("timeout", 86400)))
-            out = (proc.stdout or "") + (proc.stderr or "")
+            status.update({"state": "running", "step": label, "step_no": step_no,
+                           "step_total": len(cmds), "phase": "正在对比文件",
+                           "pct": 0, "speed": "", "eta": "", "updated": time.time()})
+
+            def on_progress(info, _sid=task_id):
+                cur = task_status.setdefault(_sid, {})
+                cur.update(info)
+                cur["phase"] = "传输中"
+                cur["updated"] = time.time()
+                if info.get("pct", 0) >= 100:
+                    cur["phase"] = "收尾中"
+
+            code, out = run_streaming(args, on_progress=on_progress,
+                                      timeout=int(task.get("timeout", 86400)), key=task_id)
+            if task_id in cancel_requested:
+                cancel_requested.discard(task_id)
+                log_line(task_id, "本轮已被手动停止")
+                with cfg_lock:
+                    task["last_run"] = time.time()
+                    task["last_result"] = "cancelled"
+                    task["last_error"] = "已手动停止这一轮"
+                    save_config()
+                status.update({"state": "cancelled", "finished": time.time(),
+                               "pct": status.get("pct", 0), "phase": "", "speed": "", "eta": ""})
+                return {"ok": False, "cancelled": True}
             f1, s1 = parse_stats(out)
             total_files += f1
-            last_code = proc.returncode
+            last_code = code
             keep = [l for l in out.splitlines() if re.search(
                 r"transferred file size|regular files transferred|error|denied|failed|No space|Broken pipe", l, re.I)]
             if keep:
                 log_line(task_id, "\n".join(keep))
-            if not (proc.returncode == 0 or proc.returncode == 24):
+            if not (code == 0 or code == 24):
                 ok = False
                 tail = ""
-                for line in (proc.stderr or "").splitlines():
+                for line in out.splitlines():
                     line = line.strip()
-                    if line and not line.startswith("rsync:") and not line.startswith("  "):
+                    if line.startswith("rsync:"):
                         tail = line
-                    elif line.startswith("rsync:"):
+                    elif line and not tail:
                         tail = line
-                if proc.returncode == 255:
-                    kind, hint = _classify_ssh_error(proc.stderr)
+                if code == 255:
+                    kind, hint = _classify_ssh_error(out)
                     err = f"连接对端失败（255）：{tail[:120] if tail else hint}"
                     log_line(task_id, f"  诊断：{hint}")
                 else:
-                    err = f"rsync 退出码 {proc.returncode}" + (f"：{tail[:120]}" if tail else "")
-                log_line(task_id, f"  这一步失败，退出码 {proc.returncode}，后续步骤跳过")
+                    err = f"rsync 退出码 {code}" + (f"：{tail[:120]}" if tail else "")
+                log_line(task_id, f"  这一步失败，退出码 {code}，后续步骤跳过")
                 break
             if f1:
                 total_size = s1 if total_size in ("0",) else total_size
@@ -725,7 +816,10 @@ def run_task(task_id, manual=False):
             task["last_error"] = "" if ok else (err or "同步失败")
             save_config()
         status.update({"state": "ok" if ok else "error", "finished": time.time(),
-                       "files": total_files, "size": total_size, "code": last_code})
+                       "files": total_files, "size": total_size, "code": last_code,
+                       "pct": 100 if ok else status.get("pct", 0),
+                       "phase": "" if ok else status.get("phase", ""),
+                       "speed": "", "eta": ""})
         log_line(task_id, f"结束：{'成功' if ok else '失败'}，本次传输 {total_files} 个文件 / {total_size}（退出码 {last_code}）")
 
         # 留档清理（双向模式或勾了历史版本）
@@ -770,7 +864,7 @@ def scheduler_loop():
         try:
             now = time.time()
             for t in list(cfg.get("tasks", [])):
-                if not t.get("enabled") or running.get(t["id"]):
+                if not t.get("enabled") or t.get("paused") or running.get(t["id"]):
                     continue
                 if now - float(t.get("last_run") or 0) >= int(t.get("interval", 300)):
                     start_task_async(t["id"])
@@ -1069,6 +1163,7 @@ def snapshot():
         "status": state,
         "notify": cfg.get("notify", {}),
         "ui_browse": bool(cfg.get("ui_browse", True)),
+        "progress_enabled": bool(cfg.get("progress_enabled", True)),
         "ui_diag": bool(cfg.get("ui_diag", True)),
         "data_dir": str(DATA_DIR),
     }
@@ -1263,6 +1358,29 @@ class Handler(BaseHTTPRequestHandler):
                 save_config()
             return self.send_json({"ok": True, "task": task})
 
+        if p == "/api/tasks/pause":
+            with cfg_lock:
+                t = next((x for x in cfg["tasks"] if x["id"] == d.get("id")), None)
+                if not t:
+                    return self.send_json({"ok": False, "error": "任务不存在"})
+                t["paused"] = bool(d.get("paused"))
+                save_config()
+            log_line(d.get("id"), "已暂停调度" if d.get("paused") else "已恢复调度")
+            return self.send_json({"ok": True, "paused": t["paused"]})
+
+        if p == "/api/tasks/cancel":
+            tid = d.get("id", "")
+            proc = running_procs.get(tid)
+            if not proc:
+                return self.send_json({"ok": False, "error": "这个任务当前没在跑"})
+            cancel_requested.add(tid)
+            try:
+                proc.kill()
+            except Exception as e:
+                return self.send_json({"ok": False, "error": str(e)})
+            log_line(tid, "收到停止指令，正在中断本轮")
+            return self.send_json({"ok": True})
+
         if p == "/api/tasks/delete":
             with cfg_lock:
                 cfg["tasks"] = [t for t in cfg["tasks"] if t["id"] != d.get("id")]
@@ -1305,6 +1423,8 @@ class Handler(BaseHTTPRequestHandler):
                     cfg["ui_browse"] = bool(d["ui_browse"])
                 if "ui_diag" in d:
                     cfg["ui_diag"] = bool(d["ui_diag"])
+                if "progress_enabled" in d:
+                    cfg["progress_enabled"] = bool(d["progress_enabled"])
                 if d.get("new_pair_code"):
                     cfg["pair_code"] = "".join(secrets.choice("0123456789") for _ in range(6))
                 save_config()

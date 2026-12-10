@@ -121,6 +121,7 @@
         <span>同步任务</span>
         <button class="btn primary" onclick="openTask()">+ 新建任务</button>
       </h3>
+      <div id="taskFilter" class="row" style="gap:8px;margin:4px 0 14px;flex-wrap:wrap"></div>
       <div id="taskList"></div>
     </div>
   </section>
@@ -194,6 +195,8 @@
       <div class="hint">纯界面辅助，不发网络请求、不改任何数据；关掉后只能手动输入路径。</div>
       <div class="switch"><input type="checkbox" id="setDiag"><label for="setDiag">任务卡片上显示「诊断」按钮（连不上时一键定位原因）</label></div>
       <div class="hint">只在你点它的时候跑，依次检查本机目录、对端端口、SSH 登录、对端目录是否存在且可写。</div>
+      <div class="switch"><input type="checkbox" id="setProgress"><label for="setProgress">同步任务显示进度条与百分比</label></div>
+      <div class="hint">开启后 rsync 会额外输出进度（<code>--info=progress2</code>），任务卡片上能看到实时百分比、速度和剩余时间；关掉就只有"同步中"三个字。</div>
     </div>
     <div class="card">
       <h3>同步通知</h3>
@@ -348,6 +351,7 @@ async function refresh(){
   $('setOffline').checked = !!nf.offline_enabled;
   $('setBrowse').checked = S.ui_browse !== false;
   $('setDiag').checked = S.ui_diag !== false;
+  $('setProgress').checked = S.progress_enabled !== false;
   document.querySelectorAll('.diagBtn').forEach(b=>{ b.style.display = (S.ui_diag === false) ? 'none' : ''; });
   document.querySelectorAll('.browseBtn').forEach(b=>{ b.style.display = (S.ui_browse === false) ? 'none' : ''; });
   if (document.activeElement !== $('setOfflineHours')) $('setOfflineHours').value = nf.offline_hours || 24;
@@ -383,28 +387,56 @@ async function refresh(){
   $('ovTaskCount').textContent = tasks.length;
   const lastT = tasks.filter(t=>t.last_run).sort((a,b)=>b.last_run-a.last_run)[0];
   $('ovLast').textContent = lastT ? fmtTime(lastT.last_run) : '—';
+  const anyRunning = Object.values(S.status||{}).some(x=>x && (x.running || x.state==='running'));
+  scheduleRefresh(anyRunning ? 1000 : 3000);
   $('ovSize').textContent = lastT ? `${lastT.last_files||0} 个文件 / ${lastT.last_size||'0'}` : '—';
 
-  $('taskList').innerHTML = tasks.length ? tasks.map(t=>{
+  const withState = tasks.map(t => {
     const st = (S.status||{})[t.id] || {};
+    let key = 'never';
+    if (st.running || st.state === 'running') key = 'running';
+    else if (t.last_result === 'ok') key = 'done';
+    else if (t.last_result === 'error') key = 'error';
+    return {t, st, key};
+  });
+  const counts = {all: withState.length, never:0, running:0, done:0, error:0};
+  withState.forEach(x => counts[x.key]++);
+  const chips = [['all','全部'],['never','未同步'],['running','同步中'],['done','已同步'],['error','失败']];
+  $('taskFilter').innerHTML = chips.map(([k,label])=>
+    `<button class="btn ${taskFilter===k?'primary':''}" onclick="setTaskFilter('${k}')">${label} <span style="opacity:.65">${counts[k]}</span></button>`
+  ).join('');
+
+  const visible = withState.filter(x => taskFilter==='all' || x.key===taskFilter);
+  $('taskList').innerHTML = visible.length ? visible.map(({t,st,key})=>{
     const peer = peers.find(p=>p.id===t.peer_id);
     let badge = '<span class="badge off">未启用</span>';
-    if (t.enabled){
-      if (st.running || st.state==='running') badge = '<span class="badge run">同步中…</span>';
-      else if (t.last_result==='ok') badge = '<span class="badge ok">成功</span>';
-      else if (t.last_result==='error') badge = '<span class="badge err">失败</span>';
-      else badge = '<span class="badge off">等待首轮</span>';
-    }
+    const pct = Math.max(0, Math.min(100, Math.round((st.pct||0))));
+    if (!t.enabled) badge = '<span class="badge off">未启用</span>';
+    else if (key === 'running') badge = `<span class="badge run">同步中 ${pct}%</span>`;
+    else if (t.paused) badge = '<span class="badge off">已暂停</span>';
+    else if (key === 'done') badge = '<span class="badge ok">已同步</span>';
+    else if (t.last_result === 'cancelled') badge = '<span class="badge off">已停止</span>';
+    else if (key === 'error') badge = '<span class="badge err">失败</span>';
+    else badge = '<span class="badge off">未同步</span>';
+    const progress = (t.enabled && key==='running') ? `
+      <div style="margin:8px 0 2px;height:6px;border-radius:4px;background:#e8eef7;overflow:hidden">
+        <div style="height:100%;width:${pct}%;background:linear-gradient(90deg,#4b7bec,#2ecc71);transition:width .4s"></div>
+      </div>
+      <div class="s" style="margin-top:2px">${esc(st.phase||'准备中')} · ${pct}%${st.speed?' · '+esc(st.speed):''}${st.eta?' · 剩 '+esc(st.eta):''}${st.files_total?' · 文件 '+st.files_done+'/'+st.files_total:''}${st.step_total>1?' · 第'+st.step_no+'/'+st.step_total+'步':''}</div>` : '';
     return `<div class="item">
       <div class="t">${esc(t.name)} ${badge}
         <span style="margin-left:auto" class="row">
-          <button class="btn" onclick="runTask('${t.id}')">立即同步</button>
+          ${key==='running'
+            ? `<button class="btn danger" onclick="cancelTask('${t.id}')">停止</button>`
+            : `<button class="btn" onclick="runTask('${t.id}')">立即同步</button>`}
+          <button class="btn" onclick="togglePause('${t.id}', ${t.paused?1:0})">${t.paused?'恢复':'暂停'}</button>
           <button class="btn diagBtn" onclick="diagTask('${t.id}')">诊断</button>
           <button class="btn" onclick="openTask('${t.id}')">编辑</button>
           <button class="btn danger" onclick="delTask('${t.id}')">删除</button>
         </span></div>
       <div class="s">${esc(t.src)} → ${esc(peer?peer.name:'已失效的设备')}${peer?':'+esc(t.dst||t.src):''} · 每 ${t.interval}s · ${dirLabel(t)}${t.keep_versions?' · 留档 '+ (t.keep_days||7) +' 天':''}</div>
       <div class="s">上次：${fmtTime(t.last_run)} · ${t.last_files||0} 个文件 / ${t.last_size||'0'}${t.last_code && t.last_code!==0 && t.last_code!==24 ? ' · 退出码 '+t.last_code : ''}</div>
+      ${progress}
       ${t.last_result==='error' && t.last_error ? `<div class="s" style="color:var(--red)">原因：${esc(t.last_error)}</div>` : ''}
     </div>`;
   }).join('') : '<div class="empty">还没有任务，点右上角新建一个</div>';
@@ -532,6 +564,9 @@ async function diagFixHost(){
   toast('指纹已重置，再点一次「立即同步」');
 }
 
+let taskFilter = 'all';
+function setTaskFilter(k){ taskFilter = k; refresh(); }
+
 /* ---------- 目录选择器 ---------- */
 let pkField = null, pkCurrent = '/data';
 
@@ -591,7 +626,8 @@ function onKeepChange(){
 }
 
 async function saveNotify(){
-  await api('/api/settings', {ui_browse: $('setBrowse').checked, ui_diag: $('setDiag').checked});
+  await api('/api/settings', {ui_browse: $('setBrowse').checked, ui_diag: $('setDiag').checked,
+                              progress_enabled: $('setProgress').checked});
   const r = await api('/api/settings', {notify: {
     enabled: $('setNotify').checked, webhook: $('setHook').value.trim(), on: $('setNotifyOn').value,
     offline_enabled: $('setOffline').checked, offline_hours: parseInt($('setOfflineHours').value || '24', 10)
@@ -635,6 +671,20 @@ async function saveTask(){
   if (!r.ok) return toast(r.error || '保存失败');
   closeModal(); toast('已保存'); refresh();
 }
+async function cancelTask(id){
+  if (!confirm('停止当前这一轮同步？已传输的部分保留，下次会接着补。')) return;
+  const r = await api('/api/tasks/cancel', {id});
+  if (!r.ok) return toast(r.error || '停止失败');
+  toast('已停止'); refresh();
+}
+
+async function togglePause(id, paused){
+  const r = await api('/api/tasks/pause', {id, paused: !paused});
+  if (!r.ok) return toast(r.error || '操作失败');
+  toast(r.paused ? '已暂停，不再自动跑' : '已恢复调度');
+  refresh();
+}
+
 async function delTask(id){
   if (!confirm('删除这个任务？日志会保留。')) return;
   await api('/api/tasks/delete', {id}); toast('已删除'); refresh();
@@ -738,7 +788,15 @@ $('picker').onclick = e => { if (e.target === $('picker')) pkClose(); };
 $('diagMask').onclick = e => { if (e.target === $('diagMask')) $('diagMask').classList.remove('on'); };
 
 refresh();
-setInterval(()=>{ if(!document.hidden) refresh(); }, 3000);
+let refreshTimer = null;
+function scheduleRefresh(ms){
+  if (refreshTimer && refreshTimer._ms === ms) return;
+  if (refreshTimer) clearInterval(refreshTimer);
+  const t = setInterval(()=>{ if(!document.hidden) refresh(); }, ms);
+  t._ms = ms;
+  refreshTimer = t;
+}
+scheduleRefresh(3000);
 
 </script>
 </body>
