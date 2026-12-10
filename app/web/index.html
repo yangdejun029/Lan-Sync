@@ -70,6 +70,9 @@
   .mono{font:12px ui-monospace,Menlo,monospace;background:var(--bg);border:1px solid var(--line);
     border-radius:8px;padding:8px 10px;word-break:break-all;color:#33445c}
   .hint{font-size:12.5px;color:var(--muted);margin-top:8px}
+  .indet{background:repeating-linear-gradient(45deg,#4b7bec 0 10px,#7ba3f0 10px 20px);
+         background-size:40px 100%;animation:mv .9s linear infinite}
+  @keyframes mv{from{background-position:0 0}to{background-position:40px 0}}
   .empty{color:var(--muted);font-size:13px;padding:16px 0;text-align:center}
   .mask{position:fixed;inset:0;background:rgba(15,23,36,.45);display:none;place-items:center;z-index:50;padding:20px}
   .mask.on{display:grid}
@@ -770,11 +773,12 @@ async function refresh(){
     else if (t.last_result === 'waiting') badge = '<span class="badge off">⏳ 等待上线</span>';
     else if (key === 'error') badge = '<span class="badge err">失败</span>';
     else badge = '<span class="badge off">未同步</span>';
+    const scanning = (st.phase||'').indexOf('对比') >= 0 && pct === 0;
     const progress = (t.enabled && key==='running') ? `
       <div style="margin:8px 0 2px;height:6px;border-radius:4px;background:#e8eef7;overflow:hidden">
-        <div style="height:100%;width:${pct}%;background:linear-gradient(90deg,#4b7bec,#2ecc71);transition:width .4s"></div>
+        <div class="${scanning?'indet':''}" style="height:100%;width:${scanning?100:pct}%;${scanning?'':'background:linear-gradient(90deg,#4b7bec,#2ecc71);transition:width .4s'}"></div>
       </div>
-      <div class="s" style="margin-top:2px">${esc(st.phase||'准备中')} · ${pct}%${st.speed?' · '+esc(st.speed):''}${st.eta?' · 剩 '+esc(st.eta):''}${st.files_total?' · 文件 '+st.files_done+'/'+st.files_total:''}${st.step_total>1?' · 第'+st.step_no+'/'+st.step_total+'步':''}</div>` : '';
+      <div class="s" style="margin-top:2px">${esc(st.phase||'准备中')}${scanning?'':' · '+pct+'%'}${st.speed?' · '+esc(st.speed):''}${st.eta?' · 剩 '+esc(st.eta):''}${st.files_total?' · 文件 '+st.files_done+'/'+st.files_total:''}${(st.started&&S.now)?' · 已等 '+Math.max(0,Math.round(S.now-st.started))+'s':(st.elapsed?' · 已等 '+st.elapsed+'s':'')}${st.step_total>1?' · 第'+st.step_no+'/'+st.step_total+'步':''}</div>` : '';
     return `<div class="item">
       <div class="t">${esc(t.name)} ${badge}
         <span style="margin-left:auto" class="row">

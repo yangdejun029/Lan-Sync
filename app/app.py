@@ -22,7 +22,7 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-APP_VERSION = "2.19.0"
+APP_VERSION = "2.20.0"
 CONFIG_DIR = Path(os.environ.get("CONFIG_DIR", "/config"))
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
 SSH_DIR = Path(os.environ.get("SSH_DIR", "/ssh"))
@@ -46,6 +46,7 @@ task_status = {}      # task_id -> dict
 running_procs = {}    # task_id -> Popen，用于取消本轮
 cancel_requested = set()
 retry_state = {}      # task_id -> {"tries": n, "at": ts}  失败后的自动重试
+_speed_track = {}     # task_id -> (已传字节, 时间)，用来自己算速度
 start_lock = threading.Lock()
 pending_start = set()
 
@@ -556,7 +557,9 @@ def _opts(task):
     pv = task.get("progress") or ""
     use_progress = (pv == "on") or (pv != "off" and cfg.get("progress_enabled", True))
     if use_progress:
-        o += ["--info=progress2", "--no-inc-recursive"]
+        # flist2 让"数文件"这一步也吐进度。公网上目录树大时，这一步光靠延迟就能磨几分钟，
+        # 没有它界面就是干等着 0%。
+        o += ["--info=progress2,flist2", "--no-inc-recursive"]
     # 传输压缩：公网上行是瓶颈时有用；视频这类已经压过的靠 skip-compress 跳过，免得白烧 CPU
     comp = task.get("compress") or ""
     if comp == "on":
@@ -646,8 +649,23 @@ PROGRESS_RE = re.compile(r"^\s*([\d,\.]+\s*[KMGT]?i?B?)?\s*(\d{1,3})%\s+([\d\.]+
 
 
 def parse_progress(text):
-    """把 rsync --info=progress2 的一行解析成结构化进度。"""
+    """把 rsync --info=progress2 / flist2 的一行解析成结构化进度。"""
     info = {}
+    m = re.match(r"^([\d,]+) files? to consider$", text.strip())
+    if m:
+        info["considered"] = int(m.group(1).replace(",", ""))
+        return info
+    m = re.match(r"^([\d,]+) files?\.*\.*$", text.strip())
+    if m:
+        info["scanned"] = int(m.group(1).replace(",", ""))
+        return info
+    # 进度行的第一列是已传字节数（human-readable 打开时也常是 13,139,968 这种）
+    m = re.match(r"^\s*([\d,]+)\s", text)
+    if m:
+        try:
+            info["bytes"] = int(m.group(1).replace(",", ""))
+        except Exception:
+            pass
     m = re.search(r"(\d{1,3})%", text)
     if m:
         info["pct"] = min(100, int(m.group(1)))
@@ -692,7 +710,8 @@ def run_streaming(args, on_line=None, on_progress=None, timeout=86400, key=None)
             text = seg.decode("utf-8", "ignore").strip()
             if not text:
                 continue
-            if "%" in text and ("xfr" in text or "to-chk" in text or "B/s" in text):
+            if re.match(r"^[\d,]+ files?(\.*\.*| to consider)$", text) or \
+                    ("%" in text and ("xfr" in text or "to-chk" in text or "B/s" in text)):
                 if on_progress:
                     on_progress(parse_progress(text))
             else:
@@ -722,6 +741,15 @@ def mark_failed(task, result, msg):
             save_config()
     except Exception:
         pass
+
+
+def fmt_bytes_rate(bps):
+    """把 字节/秒 变成 1.2MB/s 这种。慢链路上 kB/s 也该显示出来。"""
+    bps = max(0.0, float(bps))
+    for unit, size in (("GB/s", 1 << 30), ("MB/s", 1 << 20), ("kB/s", 1 << 10)):
+        if bps >= size:
+            return f"{bps / size:.1f}{unit}"
+    return f"{bps:.0f}B/s"
 
 
 def _classify_ssh_error(text):
@@ -1119,9 +1147,30 @@ def run_task(task_id, manual=False):
 
             def on_progress(info, _sid=task_id):
                 cur = task_status.setdefault(_sid, {})
+                now = time.time()
+                if "scanned" in info:
+                    cur.update({"phase": f"正在对比文件（已数到 {info['scanned']} 个）",
+                                "scanned": info["scanned"], "updated": now,
+                                "elapsed": int(now - float(cur.get("started") or now))})
+                    return
+                if "considered" in info:
+                    cur.update({"phase": f"对比完成：{info['considered']} 个文件",
+                                "scanned": info["considered"], "updated": now,
+                                "elapsed": int(now - float(cur.get("started") or now))})
+                    return
+                # 速度兜底：rsync 在慢链路上头几秒常报 0.00kB/s，用字节增量自己算
+                b = info.pop("bytes", None)
+                if b is not None:
+                    prev, prev_at = _speed_track.get(_sid, (None, now))
+                    if prev is not None and b > prev and now - prev_at > 0.4:
+                        sp = (b - prev) / (now - prev_at)
+                        if not info.get("speed") or info["speed"].startswith("0.00"):
+                            info["speed"] = fmt_bytes_rate(sp)
+                    _speed_track[_sid] = (b, now)
                 cur.update(info)
                 cur["phase"] = "传输中"
-                cur["updated"] = time.time()
+                cur["updated"] = now
+                cur["elapsed"] = int(now - float(cur.get("started") or now))
                 if info.get("pct", 0) >= 100:
                     cur["phase"] = "收尾中"
 
@@ -1727,6 +1776,7 @@ def snapshot():
         state[t["id"]] = st
     return {
         "version": APP_VERSION,
+        "now": time.time(),
         "node_name": cfg["node_name"],
         "pair_code": cfg["pair_code"],
         "ip": local_ip(),
