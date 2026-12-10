@@ -20,7 +20,7 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-APP_VERSION = "2.6.0"
+APP_VERSION = "2.6.1"
 CONFIG_DIR = Path(os.environ.get("CONFIG_DIR", "/config"))
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
 SSH_DIR = Path(os.environ.get("SSH_DIR", "/ssh"))
@@ -328,8 +328,8 @@ def _classify_ssh_error(text):
         return ("hostkey", "对方的 SSH 主机指纹变了（通常是那台机器重装过容器或没挂载 /ssh 卷）。"
                            "在本机控制台点「重置对方指纹」再同步一次即可。")
     if "permission denied" in t:
-        return ("auth", "密码/密钥被拒。对方把本机删掉过，或者对方的 authorized_keys 不是最新——"
-                       "去「设备配对」重新配对一次。")
+        return ("auth", "密码/密钥被拒：对方没把本机公钥装进去，或者装进去了但没生效。"
+                       "先让对方重启一次容器（旧版本要重启才生效）；重启后还不行，就在「设备配对」里重新配一次。")
     if "connection refused" in t:
         return ("refused", "端口能到但没人接。对方容器里的 sshd 没起来，或接收端被关掉了——"
                           "去对方控制台的「设置」确认接收端开着，或重启对方容器。")
@@ -625,6 +625,38 @@ def pair_with(host, code, web_port=WEB_PORT):
     return peer
 
 
+SSH_HOME = Path(os.environ.get("SSH_HOME", f"/home/{SYNC_USER}/.ssh"))
+
+
+def apply_authorized_keys():
+    """把 /ssh 里的公钥同步到 sshd 真正读取的位置。
+
+    配对是运行中发生的，而 sshd 只认 ~/.ssh/authorized_keys；
+    只在容器启动时拷一次的话，新配对的机器要等重启才能登进来。
+    """
+    if not AUTH_KEYS.exists():
+        return False
+    try:
+        SSH_HOME.mkdir(parents=True, exist_ok=True)
+        target = SSH_HOME / "authorized_keys"
+        target.write_text(AUTH_KEYS.read_text("utf-8"), "utf-8")
+        target.chmod(0o600)
+        try:
+            SSH_HOME.chmod(0o700)
+        except Exception:
+            pass
+        try:
+            import shutil as _sh
+            _sh.chown(SSH_HOME, user=SYNC_USER)
+            _sh.chown(target, user=SYNC_USER)
+        except Exception:
+            pass
+        return True
+    except Exception as e:
+        log_line("system", f"公钥落位失败：{e}")
+        return False
+
+
 def add_authorized_key(key):
     AUTH_KEYS.parent.mkdir(parents=True, exist_ok=True)
     key = key.strip()
@@ -635,6 +667,7 @@ def add_authorized_key(key):
         existing.append(key)
         AUTH_KEYS.write_text("\n".join(existing) + "\n", "utf-8")
         AUTH_KEYS.chmod(0o600)
+        apply_authorized_keys()
 
 
 def sshd_ctl(action):
@@ -791,6 +824,10 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 return self.send_json({"ok": False, "error": str(e), "steps": []})
 
+        if p == "/api/keys/apply":
+            ok = apply_authorized_keys()
+            return self.send_json({"ok": ok, "error": "" if ok else "没有可用的公钥文件"})
+
         if p == "/api/peers/forget_host":
             return self.send_json(forget_host(d.get("id", "")))
 
@@ -912,6 +949,7 @@ def main():
     ensure_keypair()
     KNOWN_HOSTS.parent.mkdir(parents=True, exist_ok=True)
     KNOWN_HOSTS.touch()
+    apply_authorized_keys()
     threading.Thread(target=scheduler_loop, daemon=True).start()
     threading.Thread(target=monitor_loop, daemon=True).start()
     print(f"lan-sync {APP_VERSION} 启动：http://{local_ip()}:{WEB_PORT}", flush=True)

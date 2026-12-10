@@ -212,9 +212,11 @@
       <div class="mono" id="setPub">—</div>
       <div class="row" style="margin-top:10px">
         <button class="btn" onclick="copyPub()">复制</button>
+        <button class="btn" onclick="applyKeys()">刷新已配对公钥</button>
         <button class="btn danger" onclick="regenKeys()">重新生成密钥对</button>
       </div>
       <div class="hint">重新生成后，已配对的设备需要重新配对一次。</div>
+      <div class="hint">对方刚配对完却提示 Permission denied 时，让对方点一下「刷新已配对公钥」，公钥即时生效，不用重启容器。</div>
     </div>
     <div class="card">
       <h3>关于</h3>
@@ -624,6 +626,11 @@ async function regenCode(){
   if (!confirm('重新生成配对码？旧的配对码立即失效。')) return;
   await api('/api/settings', {new_pair_code: true}); toast('已换新配对码'); refresh();
 }
+async function applyKeys(){
+  const r = await api('/api/keys/apply', {});
+  toast(r.ok ? '已刷新，对方可以重连了' : (r.error || '刷新失败'));
+}
+
 function copyPub(){
   navigator.clipboard?.writeText($('setPub').textContent);
   toast('已复制');
