@@ -287,6 +287,27 @@
       </div>
     </div>
     <div class="card">
+      <h3>公网与安全</h3>
+      <div class="switch" style="margin-bottom:6px">
+        <input type="checkbox" id="setLocalOnly" onchange="saveSec()"><label for="setLocalOnly">只允许内网 / VPN 访问控制台（公网地址直接拒绝）</label>
+      </div>
+      <div class="hint" id="localOnlyHint">局域网地址、Tailscale / WireGuard 隧道地址（含 100.64/10 段）都算内网。公网 IP 打开控制台会看到一页说明。同步走的 SSH 端口不受影响。</div>
+      <div class="switch" style="margin:16px 0 6px">
+        <input type="checkbox" id="setPairRotate" onchange="saveSec()"><label for="setPairRotate">配对码用一次就换新的（旧码立即失效）</label>
+      </div>
+      <div class="hint">6 位数字的配对码，暴露在公网上被逐个试出来只是时间问题。配合"错 5 次锁 10 分钟"，基本堵住了。给新设备配对时，去概览页看一眼当前的新码。</div>
+      <label class="field" style="margin-top:16px"><span>同时最多跑几个任务</span><input id="setParallel" type="number" min="1" max="10" onchange="saveSec()"></label>
+      <div class="hint" style="margin:-6px 0 0">默认 1，也就是任务排队跑。公网上行就那么点，三个任务一起跑只会互相拖慢、把每个都拖到超时。</div>
+      <div class="switch" style="margin:16px 0 6px">
+        <input type="checkbox" id="setRetry" onchange="saveSec()"><label for="setRetry">失败后自动重试（不用干等下一个间隔）</label>
+      </div>
+      <div class="row" style="margin:6px 0 0;align-items:flex-end">
+        <label class="field" style="flex:1;margin:0"><span>最多重试几次</span><input id="setRetryTimes" type="number" min="1" max="10" onchange="saveSec()"></label>
+        <label class="field" style="flex:1;margin:0"><span>第一次隔几秒（之后逐次翻倍）</span><input id="setRetryDelay" type="number" min="5" max="3600" onchange="saveSec()"></label>
+      </div>
+      <div class="hint" style="margin-top:10px">只在“这一轮失败”之后生效，成功一次就清零；便携模式下等对端上线不算失败，不会触发重试。</div>
+    </div>
+    <div class="card">
       <h3>移动使用（两地搬机器）</h3>
       <div class="switch" style="margin-bottom:6px">
         <input type="checkbox" id="setStartup" onchange="saveMobile(true)"><label for="setStartup">开机即同步：插电开机后，一发现对端上线就先跑一轮</label>
@@ -342,6 +363,7 @@
           <option value="all">每轮同步都通知</option>
         </select>
       </label>
+      <label class="field" style="margin:4px 0 14px"><span>连续失败几次才通知（中间不吵你）</span><input id="setFailStreak" type="number" min="1" max="50" onchange="saveNotifySilent()"></label>
       <div class="switch" style="margin:4px 0 6px">
         <input type="checkbox" id="setOnStart" onchange="saveNotifySilent()"><label for="setOnStart">任务开始同步时也发一条（知道它动起来了）</label>
       </div>
@@ -413,6 +435,20 @@
     <div class="switch" style="margin-bottom:6px"><input type="checkbox" id="fResume"><label for="fResume">断点续传（中断后从上次停下的地方接着传）</label></div>
     <div class="hint" style="margin:-2px 0 12px">跨公网或链路不稳时打开，几十 G 的文件断了不用从头再来。半截文件放在 <code>.rsync-partial</code> 目录里，完成才落到正式位置。局域网里开着也没坏处，只是每轮多几次 stat。</div>
     <div class="hint" style="margin:-6px 0 14px">内置已经挡住：qBittorrent 的 <code>.!qB</code>、uTorrent 的 <code>.!ut</code>、Transmission/Deluge 的 <code>.part</code>、aria2 的 <code>.aria2</code>、群晖 Download Station 的 <code>.downloading</code>，以及 <code>.tmp</code>。上面填的后缀会追加，只写 <code>.xxx</code> 也会自动当成 <code>*.xxx</code>。</div>
+    <label class="field"><span>传输压缩</span>
+      <select id="fCompress">
+        <option value="">不压缩（局域网推荐，省 CPU）</option>
+        <option value="smart">智能：跳过视频/图片/压缩包，只压字幕文本这类</option>
+        <option value="on">总是压缩（CPU 换流量，NAS 性能弱别开）</option>
+      </select>
+    </label>
+    <label class="field"><span>实时进度条</span>
+      <select id="fProgress">
+        <option value="">跟随全局设置</option>
+        <option value="on">这条任务显示进度</option>
+        <option value="off">这条任务不显示（几十万小文件能省掉一次预扫描）</option>
+      </select>
+    </label>
     <label class="field"><span>限速 KB/s（留空不限）</span><input id="fBw" placeholder=""></label>
     <div class="switch" style="margin-bottom:10px"><input type="checkbox" id="fDel"><label for="fDel">目标端严格镜像（源端删除的文件，对方也删）</label></div>
     <div class="switch" style="margin-bottom:10px"><input type="checkbox" id="fKeep" onchange="onKeepChange()"><label for="fKeep">保留历史版本（被覆盖或删除的文件留档，可随时翻回）</label></div>
@@ -591,6 +627,18 @@ async function refresh(){
   document.querySelectorAll('.diagBtn').forEach(b=>{ b.style.display = (S.ui_diag === false) ? 'none' : ''; });
   document.querySelectorAll('.browseBtn').forEach(b=>{ b.style.display = (S.ui_browse === false) ? 'none' : ''; });
   if (document.activeElement !== $('setOfflineHours')) $('setOfflineHours').value = nf.offline_hours || 24;
+  if (document.activeElement !== $('setFailStreak')) $('setFailStreak').value = nf.fail_threshold || 3;
+  $('setLocalOnly').checked = S.console_local_only !== false;
+  $('setPairRotate').checked = S.pair_rotate !== false;
+  $('setRetry').checked = !!S.retry_enabled;
+  if (document.activeElement !== $('setRetryTimes')) $('setRetryTimes').value = S.retry_times ?? 3;
+  if (document.activeElement !== $('setRetryDelay')) $('setRetryDelay').value = S.retry_delay ?? 60;
+  if (document.activeElement !== $('setParallel')) $('setParallel').value = S.max_parallel ?? 1;
+  if (S.public_console_allowed) {
+    $('setLocalOnly').checked = false;
+    $('setLocalOnly').disabled = true;
+    $('localOnlyHint').textContent = '容器设了 ALLOW_PUBLIC_CONSOLE=1，这个限制被强制关闭了。去掉这个环境变量并重启才会生效。';
+  }
 
   const peers = S.peers || [];
   $('peerCount').textContent = peers.length;
@@ -610,8 +658,11 @@ async function refresh(){
     <div class="item">
       <div class="t">${esc(i.name)}
         <span class="badge ok">已接受</span>
-        <span class="hint" style="margin-left:auto">${fmtTime(i.at)}</span></div>
-      <div class="s">这台设备可以把数据推到本机；在本机建「拉取」任务或让对方建「推送」任务都能用。</div>
+        <span style="margin-left:auto;display:flex;align-items:center;gap:10px">
+          <span class="hint" style="margin:0">${fmtTime(i.at)}</span>
+          <button class="btn ghost" style="color:var(--red)" onclick="delIncoming(decodeURIComponent('${encodeURIComponent(i.name)}'))">移除</button>
+        </span></div>
+      <div class="s">这台设备可以把数据推到本机；在本机建「拉取」任务或让对方建「推送」任务都能用。移除会同时删掉它的公钥。</div>
     </div>`).join('') : '<div class="empty">还没有设备配对进来</div>';
 
   $('peerList2').innerHTML = peers.length ? peers.map(p=>`
@@ -761,6 +812,8 @@ function openTask(id){
   $('fTempPat').value = t ? (t.temp_patterns || '') : '';
   $('fTempWrap').style.display = $('fSkipTemp').checked ? '' : 'none';
   $('fResume').checked = !!(t && t.resume);
+  $('fCompress').value = t ? (t.compress || '') : '';
+  $('fProgress').value = t ? (t.progress || '') : '';
   $('fDel').checked = !!(t&&t.delete);
   $('fOn').checked = t ? !!t.enabled : true;
   onDirChange();
@@ -1043,6 +1096,31 @@ async function saveMobile(silent){
   toast(silent ? '已保存' : '已保存');
   refresh();
 }
+async function saveSec(){
+  const wantLocal = $('setLocalOnly').checked;
+  if (wantLocal && !confirm('打开后，从公网 IP 打开这个控制台会被拒绝（只留内网和 VPN）。确认要开吗？')) {
+    $('setLocalOnly').checked = false;
+    return;
+  }
+  const r = await api('/api/settings', {
+    console_local_only: wantLocal,
+    pair_rotate: $('setPairRotate').checked,
+    retry_enabled: $('setRetry').checked,
+    retry_times: parseInt($('setRetryTimes').value || '3', 10),
+    retry_delay: parseInt($('setRetryDelay').value || '60', 10),
+    max_parallel: parseInt($('setParallel').value || '1', 10)
+  });
+  toast(r.ok ? '已保存' : (r.error || '保存失败'));
+  refresh();
+}
+
+async function delIncoming(name){
+  if (!confirm('移除「' + name + '」？它会立刻失去推送权限，公钥也会被删掉。')) return;
+  const r = await api('/api/incoming/delete', {name});
+  toast(r.ok ? (r.key_removed ? '已移除，公钥也删掉了' : '已移除') : (r.error || '移除失败'));
+  refresh();
+}
+
 async function savePrefs(){
   const r = await api('/api/settings', {ui_browse: $('setBrowse').checked,
                                         ui_diag: $('setDiag').checked,
@@ -1055,6 +1133,7 @@ async function saveNotifySilent(){
     enabled: $('setNotify').checked, on: $('setNotifyOn').value,
     done_enabled: $('setDone').checked, done_idle_min: parseInt($('setDoneIdle').value || '3', 10),
     on_start: $('setOnStart').checked, skip_empty: $('setSkipEmpty').checked,
+    fail_threshold: parseInt($('setFailStreak').value || '3', 10),
     offline_enabled: $('setOffline').checked, offline_hours: parseInt($('setOfflineHours').value || '24', 10)
   }});
   toast(r.ok ? '已保存' : '保存失败');
@@ -1127,6 +1206,8 @@ async function saveTask(){
     skip_temp: $('fSkipTemp').checked,
     temp_patterns: $('fTempPat').value.trim(),
     resume: $('fResume').checked,
+    compress: $('fCompress').value,
+    progress: $('fProgress').value,
   };
   const r = await api('/api/tasks/save', {task});
   if (!r.ok) return toast(r.error || '保存失败');

@@ -8,7 +8,8 @@ services:
     restart: unless-stopped
     network_mode: host
     environment:
-      # - DISABLE_AUTH=1   # 忘记控制台密码时临时打开，改完密码删掉这行
+      # - DISABLE_AUTH=1
+      # - ALLOW_PUBLIC_CONSOLE=1   # 允许公网地址打开控制台（默认只放内网/VPN）   # 忘记控制台密码时临时打开，改完密码删掉这行
       WEB_PORT: "18089"
       SSH_PORT: "19722"
       SYNC_USER: lansync

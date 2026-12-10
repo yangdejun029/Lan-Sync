@@ -6,6 +6,7 @@
 import concurrent.futures
 import hashlib
 import json
+import ipaddress
 import os
 import re
 import secrets
@@ -21,7 +22,7 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-APP_VERSION = "2.16.0"
+APP_VERSION = "2.17.0"
 CONFIG_DIR = Path(os.environ.get("CONFIG_DIR", "/config"))
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
 SSH_DIR = Path(os.environ.get("SSH_DIR", "/ssh"))
@@ -44,6 +45,9 @@ task_logs = {}        # task_id -> deque[str]
 task_status = {}      # task_id -> dict
 running_procs = {}    # task_id -> Popen，用于取消本轮
 cancel_requested = set()
+retry_state = {}      # task_id -> {"tries": n, "at": ts}  失败后的自动重试
+start_lock = threading.Lock()
+pending_start = set()
 
 
 # ---------------------------------------------------------------- 配置
@@ -60,7 +64,7 @@ def default_config():
         "notify": {"enabled": False, "webhook": "", "on": "fail",
                    "channels": [], "offline_enabled": False, "offline_hours": 24,
                    "done_enabled": False, "done_idle_min": 3,
-                   "on_start": False, "skip_empty": True},
+                   "on_start": False, "skip_empty": True, "fail_threshold": 3},
         "auth": {"enabled": False, "user": "admin", "salt": "", "hash": "", "sessions": {}},
         "startup_sync": False,
         "startup_delay": 15,
@@ -68,6 +72,13 @@ def default_config():
         "ui_browse": True,
         "progress_enabled": True,
         "ui_diag": True,
+        # 公网/安全（2.17.0）
+        "console_local_only": True,
+        "pair_rotate": True,
+        "max_parallel": 1,
+        "retry_enabled": False,
+        "retry_times": 3,
+        "retry_delay": 60,
     }
 
 
@@ -85,6 +96,13 @@ def load_config():
     base = default_config()
     for k, v in base.items():
         cfg.setdefault(k, v)
+    # 字典型配置（notify / auth）逐键补齐，老配置升级后也能拿到新开关的默认值
+    for k in ("notify", "auth"):
+        if isinstance(cfg.get(k), dict):
+            for kk, vv in base[k].items():
+                cfg[k].setdefault(kk, vv)
+        else:
+            cfg[k] = base[k]
     save_config()
 
 
@@ -97,6 +115,69 @@ def save_config():
 
 def new_id(prefix):
     return prefix + secrets.token_hex(4)
+
+
+# ---------------------------------------------------------------- 公网防护
+ALLOW_PUBLIC_CONSOLE = os.environ.get("ALLOW_PUBLIC_CONSOLE") == "1"
+
+# 这几条是机器对机器要用的（配对、版本探测、公钥刷新），即使控制台限制成内网也要能通
+PUBLIC_OK_PATHS = {"/api/info", "/api/login_info", "/api/pair_request", "/api/keys/apply"}
+
+_LOCAL_NETS = [ipaddress.ip_network(n) for n in (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8",
+    "169.254.0.0/16",       # 链路本地
+    "100.64.0.0/10",        # Tailscale / 运营商 CGNAT，组网工具都在这段
+    "::1/128", "fc00::/7", "fe80::/10",
+)]
+
+
+def is_local_source(ip):
+    """来源地址是不是内网 / VPN 隧道（不是公网地址）。"""
+    ip = (ip or "").strip()
+    if ip.startswith("::ffff:"):
+        ip = ip[7:]
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    return any(addr in net for net in _LOCAL_NETS if net.version == addr.version)
+
+
+_throttle = {}          # ip -> {"fails":[ts], "until":ts}
+_throttle_lock = threading.Lock()
+THROTTLE_MAX_FAILS = 5
+THROTTLE_WINDOW = 600
+THROTTLE_LOCK_SEC = 600
+
+
+def throttle_blocked(ip):
+    with _throttle_lock:
+        return float((_throttle.get(ip) or {}).get("until") or 0) > time.time()
+
+
+def throttle_fail(ip, what="配对"):
+    """10 分钟内错 5 次，锁 10 分钟。公网上放任爆破 6 位配对码是几小时的事。"""
+    now = time.time()
+    with _throttle_lock:
+        st = _throttle.setdefault(ip, {"fails": [], "until": 0})
+        st["fails"] = [t for t in st["fails"] if now - t < THROTTLE_WINDOW] + [now]
+        if len(st["fails"]) >= THROTTLE_MAX_FAILS:
+            st["until"] = now + THROTTLE_LOCK_SEC
+            st["fails"] = []
+            locked = True
+        else:
+            locked = False
+    if locked:
+        log_line("system", f"{what}失败次数过多（来源 {ip}），锁定 10 分钟")
+
+
+def throttle_ok(ip):
+    with _throttle_lock:
+        _throttle.pop(ip, None)
+
+
+def new_pair_code():
+    return "".join(secrets.choice("0123456789") for _ in range(6))
 
 
 # ---------------------------------------------------------------- 工具
@@ -405,6 +486,13 @@ TEMP_PATTERNS = [
     "*.tmp", "*.temp",
 ]
 DEFAULT_SKIP_TEMP = True
+# 已经压过的类型，开压缩时跳过（rsync 默认列表里没有 mkv 这些）
+SKIP_COMPRESS_EXTS = [
+    "mkv", "mp4", "m4v", "avi", "mov", "wmv", "flv", "ts", "m2ts", "rmvb",
+    "iso", "zip", "rar", "7z", "gz", "bz2", "xz", "zst",
+    "jpg", "jpeg", "png", "gif", "webp", "heic",
+    "mp3", "flac", "aac", "m4a", "ogg", "opus",
+]
 ARCHIVE_KEEP_DAYS = int(os.environ.get("ARCHIVE_KEEP_DAYS", "7"))
 DIRECTIONS = ("push", "pull", "both")
 
@@ -419,8 +507,17 @@ def _opts(task):
         o += ["--partial-dir=.rsync-partial"]
     else:
         o.append("--partial")
-    if cfg.get("progress_enabled", True):
+    # 进度条：任务级三态（空 = 跟随全局）
+    pv = task.get("progress") or ""
+    use_progress = (pv == "on") or (pv != "off" and cfg.get("progress_enabled", True))
+    if use_progress:
         o += ["--info=progress2", "--no-inc-recursive"]
+    # 传输压缩：公网上行是瓶颈时有用；视频这类已经压过的靠 skip-compress 跳过，免得白烧 CPU
+    comp = task.get("compress") or ""
+    if comp == "on":
+        o.append("--compress")
+    elif comp == "smart":
+        o += ["--compress", "--skip-compress=" + ",".join(SKIP_COMPRESS_EXTS)]
     if task.get("bwlimit"):
         o.append(f"--bwlimit={int(task['bwlimit'])}")
     if task.get("skip_temp", DEFAULT_SKIP_TEMP):
@@ -652,7 +749,10 @@ def diagnose_task(task_id):
         except Exception:
             pass
     except Exception as e:
-        add("对端控制台可访问", False, f"{base} 打不开（{e}）")
+        if getattr(e, "code", None) == 403:
+            add("对端控制台可访问", True, "对端只允许内网访问控制台，这项跳过（不影响同步）")
+        else:
+            add("对端控制台可访问", False, f"{base} 打不开（{e}）")
 
     try:
         socket.setdefaulttimeout(5)
@@ -1043,12 +1143,29 @@ def run_task(task_id, manual=False):
             if direction in ("push", "both"):
                 prune_remote(peer, task.get("dst") or task["src"], keep)
 
-        # 通知：失败必发；成功按设置（all = 成功也发）
+        # 通知：失败按「连续失败几次才通知」；成功按设置（all = 成功也发）
         n = cfg.get("notify") or {}
         empty_round = (total_files == 0 and str(total_size) in ("0", "0 bytes", "0.00"))
+        try:
+            threshold = max(1, min(50, int(n.get("fail_threshold") or 3)))
+        except Exception:
+            threshold = 3
+        if ok:
+            streak = 0
+            if task.get("fail_streak"):
+                with cfg_lock:
+                    task["fail_streak"] = 0
+        else:
+            streak = int(task.get("fail_streak") or 0) + 1
+            with cfg_lock:
+                task["fail_streak"] = streak
+            save_config()
+        fail_notify = (not ok) and (streak % threshold == 0)
+        if not ok and not fail_notify:
+            log_line(task_id, f"连续失败第 {streak} 次，按设置攒到 {threshold} 次再通知")
         if empty_round and n.get("skip_empty", True) and ok:
             log_line(task_id, "本轮没有文件变化，按设置不发通知")
-        elif n.get("enabled") and (not ok or n.get("on") == "all"):
+        elif n.get("enabled") and ((ok and n.get("on") == "all") or (not ok and fail_notify)):
             head = "✅ 同步成功" if ok else "❌ 同步失败"
             body = (f"{head}\n设备：{cfg['node_name']}\n任务：{task.get('name')}\n"
                     f"路径：{task['src']} ↔ {peer['name']}:{task.get('dst') or task['src']}\n"
@@ -1057,23 +1174,85 @@ def run_task(task_id, manual=False):
                 body += f"\n错误：{task['last_error']}"
             send_notify(body)
 
+        if ok:
+            retry_state.pop(task_id, None)
+        else:
+            schedule_retry(task, task_id)
         return {"ok": ok, "files": total_files, "size": total_size, "code": last_code}
     except subprocess.TimeoutExpired:
         log_line(task_id, "超时，已中断")
         status.update({"state": "error", "finished": time.time()})
         mark_failed(task, "error", "超时")
+        schedule_retry(task, task_id)
         return {"ok": False, "error": "超时"}
     except Exception as e:
         log_line(task_id, f"异常：{e}")
         status.update({"state": "error", "finished": time.time()})
         mark_failed(task, "error", str(e))
+        schedule_retry(task, task_id)
         return {"ok": False, "error": str(e)}
     finally:
         running[task_id] = False
 
 
+def running_count():
+    return sum(1 for v in running.values() if v)
+
+
+def max_parallel():
+    try:
+        return max(1, min(10, int(cfg.get("max_parallel") or 1)))
+    except Exception:
+        return 1
+
+
+def retry_cfg():
+    try:
+        times = max(1, min(10, int(cfg.get("retry_times") or 3)))
+    except Exception:
+        times = 3
+    try:
+        base = max(5, min(3600, int(cfg.get("retry_delay") or 60)))
+    except Exception:
+        base = 60
+    return times, base
+
+
+def schedule_retry(task, tid):
+    """失败后隔一会儿自己再试，不用干等下一个同步间隔（公网瞬断很常见）。"""
+    if not cfg.get("retry_enabled"):
+        return
+    times, base = retry_cfg()
+    st = retry_state.setdefault(tid, {"tries": 0, "at": 0})
+    if st["tries"] >= times:
+        log_line(tid, f"  自动重试已用完（{times} 次），等下一个同步间隔")
+        retry_state.pop(tid, None)
+        return
+    st["tries"] += 1
+    delay = min(base * (2 ** (st["tries"] - 1)), 3600)
+    st["at"] = time.time() + delay
+    log_line(tid, f"  将在 {delay} 秒后自动重试（第 {st['tries']} 次，最多 {times} 次）")
+
+
 def start_task_async(task_id, manual=False):
-    threading.Thread(target=run_task, args=(task_id, manual), daemon=True).start()
+    with start_lock:
+        if running.get(task_id) or task_id in pending_start:
+            return False
+        if running_count() >= max_parallel():
+            return False
+        pending_start.add(task_id)
+
+    def go():
+        with start_lock:
+            pending_start.discard(task_id)
+        try:
+            run_task(task_id, manual)
+        finally:
+            with start_lock:
+                pending_start.discard(task_id)
+
+    threading.Thread(target=go, daemon=True).start()
+    return True
 
 
 def scheduler_loop():
@@ -1083,8 +1262,19 @@ def scheduler_loop():
             for t in list(cfg.get("tasks", [])):
                 if not t.get("enabled") or t.get("paused") or running.get(t["id"]):
                     continue
+                tid = t["id"]
+                rs = retry_state.get(tid) or {}
+                due = float(rs.get("at") or 0)
+                if due:
+                    if now < due or running_count() >= max_parallel():
+                        continue
+                    retry_state[tid] = {"tries": rs.get("tries", 0), "at": 0}
+                    start_task_async(tid)
+                    continue
                 if now - float(t.get("last_run") or 0) >= int(t.get("interval", 300)):
-                    start_task_async(t["id"])
+                    if running_count() >= max_parallel():
+                        continue
+                    start_task_async(tid)
         except Exception as e:
             print("scheduler error:", e, flush=True)
         time.sleep(3)
@@ -1439,6 +1629,25 @@ def add_authorized_key(key):
         apply_authorized_keys()
 
 
+def remove_authorized_key(key):
+    """把某个公钥从 authorized_keys 里摘掉（解除配对时用），返回是否真的删了东西。"""
+    key = (key or "").strip()
+    if not key.startswith("ssh-"):
+        return False
+    core = " ".join(key.split()[:2])
+    try:
+        lines = AUTH_KEYS.read_text("utf-8").splitlines()
+    except Exception:
+        return False
+    keep = [l for l in lines if " ".join(l.split()[:2]) != core]
+    if len(keep) == len(lines):
+        return False
+    AUTH_KEYS.write_text("\n".join(keep) + ("\n" if keep else ""), "utf-8")
+    AUTH_KEYS.chmod(0o600)
+    apply_authorized_keys()
+    return True
+
+
 def sshd_ctl(action):
     try:
         subprocess.run(["bash", SSHD_CTL, action], capture_output=True, timeout=20)
@@ -1487,6 +1696,13 @@ def snapshot():
         "startup_state": startup_state.get("phase", "idle"),
         "progress_enabled": bool(cfg.get("progress_enabled", True)),
         "ui_diag": bool(cfg.get("ui_diag", True)),
+        "console_local_only": bool(cfg.get("console_local_only", True)),
+        "public_console_allowed": ALLOW_PUBLIC_CONSOLE,
+        "pair_rotate": bool(cfg.get("pair_rotate", True)),
+        "max_parallel": max_parallel(),
+        "retry_enabled": bool(cfg.get("retry_enabled")),
+        "retry_times": retry_cfg()[0],
+        "retry_delay": retry_cfg()[1],
         "data_dir": str(DATA_DIR),
     }
 
@@ -1533,6 +1749,36 @@ class Handler(BaseHTTPRequestHandler):
         exp = _sessions().get(tok)
         return bool(exp and exp > time.time())
 
+    def console_blocked(self, p):
+        """公网防护：默认只让内网/VPN 来源打开控制台。"""
+        if not cfg.get("console_local_only", True) or ALLOW_PUBLIC_CONSOLE:
+            return False
+        if p in PUBLIC_OK_PATHS:
+            return False
+        return not is_local_source(self.client_address[0])
+
+    def deny_public(self, p):
+        if p.startswith("/api/"):
+            return self.send_json({"ok": False,
+                                   "error": "控制台只允许内网或 VPN 访问（公网上会明文传密码）"}, 403)
+        body = ("""<!doctype html><html lang=zh><meta charset=utf-8><title>lan-sync</title>"""
+                """<style>body{font-family:-apple-system,"PingFang SC",system-ui,sans-serif;background:#f6f7f9;"""
+                """margin:0;height:100vh;display:flex;align-items:center;justify-content:center;color:#25303f}"""
+                """div{background:#fff;padding:34px 38px;border-radius:14px;box-shadow:0 8px 30px rgba(20,30,50,.08);"""
+                """max-width:460px;line-height:1.75}h3{margin:0 0 12px;font-size:17px}p{margin:0 0 10px;color:#5b6b80;"""
+                """font-size:14px}code{background:#f2f4f7;padding:1px 5px;border-radius:4px}</style>"""
+                """<div><h3>控制台只对内网开放</h3>"""
+                """<p>这个访问来自公网地址。为了避免密码和登录状态在公网上明文传输，默认拒绝打开控制台。</p>"""
+                """<p>请改用局域网 IP，或者先连上 Tailscale / WireGuard 之类的隧道再访问。</p>"""
+                """<p>确实要开在公网，去设置里关掉「只允许内网访问控制台」，或给容器加环境变量 """
+                """<code>ALLOW_PUBLIC_CONSOLE=1</code>。</p></div></html>""")
+        raw = body.encode()
+        self.send_response(403)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
     def guard(self, p):
         """未登录时拦下除登录接口和静态页以外的所有请求。返回 True 表示已拦截。"""
         if self.logged_in():
@@ -1558,6 +1804,8 @@ class Handler(BaseHTTPRequestHandler):
     # -- routes
     def do_GET(self):
         p = self.path.split("?")[0]
+        if self.console_blocked(p):
+            return self.deny_public(p)
         if self.guard(p):
             return
         if p == "/api/login_info":
@@ -1599,16 +1847,23 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         p = self.path.split("?")[0]
         d = self.body()
+        if self.console_blocked(p):
+            return self.deny_public(p)
         if self.guard(p):
             return
 
         if p == "/api/login":
+            ip = self.client_address[0]
+            if throttle_blocked(ip):
+                return self.send_json({"ok": False, "error": "尝试次数太多，请 10 分钟后再试"})
             time.sleep(0.4)  # 拖慢暴力尝试
             if not auth_on():
                 return self.send_json({"ok": True})
             if not check_password(str(d.get("user", "")).strip(), str(d.get("password", ""))):
-                log_line("system", f"登录失败：来自 {self.client_address[0]}")
+                throttle_fail(ip, "登录")
+                log_line("system", f"登录失败：来自 {ip}")
                 return self.send_json({"ok": False, "error": "用户名或密码不对"})
+            throttle_ok(ip)
             tok = new_session(30 if d.get("remember", True) else 1)
             log_line("system", f"登录成功：来自 {self.client_address[0]}")
             body = json.dumps({"ok": True}, ensure_ascii=False).encode()
@@ -1661,18 +1916,36 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"ok": True})
 
         if p == "/api/pair_request":
+            ip = self.client_address[0]
+            if throttle_blocked(ip):
+                return self.send_json({"ok": False, "error": "配对尝试太频繁，请 10 分钟后再试"})
             if str(d.get("code", "")).strip() != cfg["pair_code"]:
+                throttle_fail(ip, "配对")
                 return self.send_json({"ok": False, "error": "配对码不正确"})
+            throttle_ok(ip)
+            newkey = str(d.get("pubkey", "")).strip()
             try:
-                add_authorized_key(d.get("pubkey", ""))
+                add_authorized_key(newkey)
             except Exception as e:
                 return self.send_json({"ok": False, "error": str(e)})
             name = d.get("from_name") or "未命名设备"
             with cfg_lock:
+                prev = next((i for i in cfg.get("incoming", []) if i.get("name") == name), None)
+                if prev and prev.get("key") and prev["key"] != newkey:
+                    try:
+                        remove_authorized_key(prev["key"])
+                    except Exception:
+                        pass
                 cfg["incoming"] = [i for i in cfg.get("incoming", []) if i.get("name") != name]
-                cfg["incoming"].append({"name": name, "at": time.time()})
+                cfg["incoming"].append({"name": name, "at": time.time(), "key": newkey})
+                rotated = False
+                if cfg.get("pair_rotate", True):
+                    cfg["pair_code"] = new_pair_code()
+                    rotated = True
                 save_config()
             log_line("system", f"{name} 已配对进来，现在可以把数据推给本机了")
+            if rotated:
+                log_line("system", f"配对码已自动换成新的（概览页可看），旧码立即失效")
             return self.send_json({"ok": True, "node_name": cfg["node_name"], "ssh_port": cfg["ssh_port"]})
 
         if p == "/api/pair":
@@ -1733,10 +2006,28 @@ class Handler(BaseHTTPRequestHandler):
 
         if p == "/api/peers/delete":
             with cfg_lock:
+                gone = next((x for x in cfg["peers"] if x["id"] == d.get("id")), None)
                 cfg["peers"] = [x for x in cfg["peers"] if x["id"] != d.get("id")]
                 cfg["tasks"] = [t for t in cfg["tasks"] if t["peer_id"] != d.get("id")]
                 save_config()
-            return self.send_json({"ok": True})
+            removed = remove_authorized_key((gone or {}).get("pubkey", "")) if gone else False
+            if gone:
+                log_line("system", f"已解除与 {gone.get('name')} 的配对"
+                                    + ("，并摘掉了它的公钥" if removed else ""))
+            return self.send_json({"ok": True, "key_removed": removed})
+
+        if p == "/api/incoming/delete":
+            name = str(d.get("name") or "").strip()
+            with cfg_lock:
+                ent = next((i for i in cfg.get("incoming", []) if i.get("name") == name), None)
+                cfg["incoming"] = [i for i in cfg.get("incoming", []) if i.get("name") != name]
+                save_config()
+            removed = remove_authorized_key((ent or {}).get("key", "")) if ent else False
+            if ent:
+                log_line("system", f"已移除允许推送的设备 {name}"
+                                    + ("，它的公钥也一并删掉了" if removed else "（没找到对应公钥，可能已经不是最新）"))
+            return self.send_json({"ok": bool(ent), "key_removed": removed,
+                                   "error": "" if ent else "没有这台设备"})
 
         if p == "/api/tasks/save":
             t = d.get("task") or {}
@@ -1749,7 +2040,8 @@ class Handler(BaseHTTPRequestHandler):
                         return self.send_json({"ok": False, "error": "任务不存在"})
                     old.update({k: t[k] for k in ("name", "src", "dst", "peer_id", "direction", "interval",
                                                   "excludes", "delete", "enabled", "bwlimit", "extra",
-                                                  "keep_versions", "keep_days", "skip_temp", "temp_patterns", "resume")
+                                                  "keep_versions", "keep_days", "skip_temp", "temp_patterns", "resume",
+                                                  "compress", "progress")
                                 if k in t})
                     if old.get("direction") not in DIRECTIONS:
                         old["direction"] = "push"
@@ -1766,6 +2058,8 @@ class Handler(BaseHTTPRequestHandler):
                         "keep_versions": bool(t.get("keep_versions")),
                         "skip_temp": bool(t.get("skip_temp", DEFAULT_SKIP_TEMP)),
                         "resume": bool(t.get("resume")),
+                        "compress": t.get("compress") if t.get("compress") in ("on", "smart") else "",
+                        "progress": t.get("progress") if t.get("progress") in ("on", "off") else "",
                         "temp_patterns": t.get("temp_patterns", ""),
                         "keep_days": int(t.get("keep_days") or ARCHIVE_KEEP_DAYS),
                         "bwlimit": t.get("bwlimit", ""), "extra": t.get("extra", ""),
@@ -1783,6 +2077,8 @@ class Handler(BaseHTTPRequestHandler):
                 if not t:
                     return self.send_json({"ok": False, "error": "任务不存在"})
                 t["paused"] = bool(d.get("paused"))
+                if d.get("paused"):
+                    retry_state.pop(d.get("id"), None)   # 手动暂停就别偷偷重试了
                 save_config()
             log_line(d.get("id"), "已暂停调度" if d.get("paused") else "已恢复调度")
             return self.send_json({"ok": True, "paused": t["paused"]})
@@ -1793,6 +2089,7 @@ class Handler(BaseHTTPRequestHandler):
             if not proc:
                 return self.send_json({"ok": False, "error": "这个任务当前没在跑"})
             cancel_requested.add(tid)
+            retry_state.pop(tid, None)
             try:
                 proc.kill()
             except Exception as e:
@@ -1808,7 +2105,11 @@ class Handler(BaseHTTPRequestHandler):
 
         if p == "/api/tasks/run":
             tid = d.get("id")
-            start_task_async(tid, manual=True)
+            if running.get(tid):
+                return self.send_json({"ok": False, "error": "这一轮还没跑完"})
+            if not start_task_async(tid, manual=True):
+                return self.send_json({"ok": False,
+                                       "error": f"同时最多跑 {max_parallel()} 个任务，先等手上的跑完（去设置里能调高）"})
             return self.send_json({"ok": True})
 
         if p == "/api/settings":
@@ -1837,6 +2138,11 @@ class Handler(BaseHTTPRequestHandler):
                         n["on_start"] = bool(nn["on_start"])
                     if "skip_empty" in nn:
                         n["skip_empty"] = bool(nn["skip_empty"])
+                    if "fail_threshold" in nn:
+                        try:
+                            n["fail_threshold"] = max(1, min(50, int(nn["fail_threshold"] or 3)))
+                        except Exception:
+                            pass
                     if "done_enabled" in nn:
                         n["done_enabled"] = bool(nn["done_enabled"])
                     if "done_idle_min" in nn:
@@ -1864,6 +2170,27 @@ class Handler(BaseHTTPRequestHandler):
                     cfg["ui_diag"] = bool(d["ui_diag"])
                 if "progress_enabled" in d:
                     cfg["progress_enabled"] = bool(d["progress_enabled"])
+                if "console_local_only" in d:
+                    cfg["console_local_only"] = bool(d["console_local_only"])
+                if "pair_rotate" in d:
+                    cfg["pair_rotate"] = bool(d["pair_rotate"])
+                if "retry_enabled" in d:
+                    cfg["retry_enabled"] = bool(d["retry_enabled"])
+                if "retry_times" in d:
+                    try:
+                        cfg["retry_times"] = max(1, min(10, int(d["retry_times"] or 3)))
+                    except Exception:
+                        pass
+                if "retry_delay" in d:
+                    try:
+                        cfg["retry_delay"] = max(5, min(3600, int(d["retry_delay"] or 60)))
+                    except Exception:
+                        pass
+                if "max_parallel" in d:
+                    try:
+                        cfg["max_parallel"] = max(1, min(10, int(d["max_parallel"] or 1)))
+                    except Exception:
+                        pass
                 if d.get("new_pair_code"):
                     cfg["pair_code"] = "".join(secrets.choice("0123456789") for _ in range(6))
                 save_config()
