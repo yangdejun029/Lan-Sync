@@ -18,7 +18,7 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-APP_VERSION = "2.3.0"
+APP_VERSION = "2.4.0"
 CONFIG_DIR = Path(os.environ.get("CONFIG_DIR", "/config"))
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
 SSH_DIR = Path(os.environ.get("SSH_DIR", "/ssh"))
@@ -52,7 +52,8 @@ def default_config():
         "peers": [],
         "tasks": [],
         "incoming": [],
-        "notify": {"enabled": False, "webhook": "", "on": "fail"},
+        "notify": {"enabled": False, "webhook": "", "on": "fail",
+                   "offline_enabled": False, "offline_hours": 24},
     }
 
 
@@ -372,12 +373,33 @@ def peer_online(peer):
 
 def monitor_loop():
     while True:
+        n = cfg.get("notify") or {}
+        try:
+            hours = float(n.get("offline_hours") or 0)
+        except Exception:
+            hours = 0
         for p in list(cfg.get("peers", [])):
             try:
-                p["online"] = peer_online(p)
-                p["checked"] = time.time()
+                online = peer_online(p)
             except Exception:
-                p["online"] = False
+                online = False
+            p["online"] = online
+            p["checked"] = time.time()
+            if online:
+                p.pop("offline_since", None)
+                p["offline_alerted"] = False
+                continue
+            if not p.get("offline_since"):
+                p["offline_since"] = time.time()
+            offline_for = time.time() - p["offline_since"]
+            if (n.get("enabled") and n.get("offline_enabled") and hours > 0
+                    and not p.get("offline_alerted") and offline_for >= hours * 3600):
+                p["offline_alerted"] = True
+                send_notify(
+                    f"⚠️ 对端离线提醒\n设备：{cfg['node_name']}\n对端：{p.get('name')}（{p.get('host')}）\n"
+                    f"已连续 {max(1, int(offline_for // 3600))} 小时无法连接，同步已停\n"
+                    f"时间：{time.strftime('%Y-%m-%d %H:%M')}")
+                save_config()
         time.sleep(20)
 
 
@@ -656,6 +678,13 @@ class Handler(BaseHTTPRequestHandler):
                         n["webhook"] = str(nn["webhook"]).strip()[:500]
                     if nn.get("on") in ("fail", "all"):
                         n["on"] = nn["on"]
+                    if "offline_enabled" in nn:
+                        n["offline_enabled"] = bool(nn["offline_enabled"])
+                    if "offline_hours" in nn:
+                        try:
+                            n["offline_hours"] = max(1, min(720, int(nn["offline_hours"] or 24)))
+                        except Exception:
+                            pass
                 if d.get("new_pair_code"):
                     cfg["pair_code"] = "".join(secrets.choice("0123456789") for _ in range(6))
                 save_config()

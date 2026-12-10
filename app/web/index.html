@@ -190,6 +190,10 @@
           <option value="all">每轮同步都通知</option>
         </select>
       </label>
+      <div class="switch" style="margin:14px 0 10px">
+        <input type="checkbox" id="setOffline"><label for="setOffline">对端离线提醒（设备关机或掉线太久时提醒我）</label>
+      </div>
+      <label class="field"><span>连续离线超过多少小时提醒</span><input id="setOfflineHours" value="24"></label>
       <div class="row">
         <button class="btn primary" onclick="saveNotify()">保存</button>
         <button class="btn" onclick="testNotify()">发送测试消息</button>
@@ -278,6 +282,8 @@ async function refresh(){
   if (document.activeElement !== $('setHook')) $('setHook').value = nf.webhook || '';
   $('setNotify').checked = !!nf.enabled;
   $('setNotifyOn').value = nf.on || 'fail';
+  $('setOffline').checked = !!nf.offline_enabled;
+  if (document.activeElement !== $('setOfflineHours')) $('setOfflineHours').value = nf.offline_hours || 24;
 
   const peers = S.peers || [];
   $('peerCount').textContent = peers.length;
@@ -375,7 +381,8 @@ function onKeepChange(){
 
 async function saveNotify(){
   const r = await api('/api/settings', {notify: {
-    enabled: $('setNotify').checked, webhook: $('setHook').value.trim(), on: $('setNotifyOn').value
+    enabled: $('setNotify').checked, webhook: $('setHook').value.trim(), on: $('setNotifyOn').value,
+    offline_enabled: $('setOffline').checked, offline_hours: parseInt($('setOfflineHours').value || '24', 10)
   }});
   toast(r.ok ? '已保存' : '保存失败'); refresh();
 }
