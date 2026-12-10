@@ -52,7 +52,7 @@ PermitTunnel no
 UseDNS no
 ClientAliveInterval 60
 ClientAliveCountMax 3
-LogLevel INFO
+LogLevel VERBOSE
 Subsystem sftp internal-sftp
 EOF
 chmod 600 "$SSHD_CONF"

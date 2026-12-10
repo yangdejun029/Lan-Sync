@@ -282,6 +282,7 @@
       <button class="btn primary" onclick="diagRepair()" style="white-space:nowrap">重新推送公钥</button>
     </div>
     <div class="row" style="justify-content:flex-end;margin-top:16px;gap:8px">
+      <button class="btn" id="diagRemoteFix" style="display:none" onclick="diagRemoteFix()">自动修复对端</button>
       <button class="btn" id="diagFix" style="display:none" onclick="diagFixHost()">重置对方指纹</button>
       <button class="btn" onclick="document.getElementById('diagMask').classList.remove('on')">关闭</button>
     </div>
@@ -504,6 +505,14 @@ async function diagTask(id){
     </div>`).join('') + (r.hint ? `<div class="hint" style="margin:12px 0 0;color:var(--red)">${esc(r.hint)}</div>` : '');
   $('diagFix').style.display = (r.kind === 'hostkey') ? '' : 'none';
   $('diagRepair').style.display = (r.need_repair || r.kind === 'auth') ? '' : 'none';
+  $('diagRemoteFix').style.display = r.can_fix ? '' : 'none';
+}
+
+async function diagRemoteFix(){
+  toast('正在修复对端…');
+  const r = await api('/api/peers/fix_remote', {id: diagPeerId});
+  if (r.ok){ toast('修好了，链路已通'); $('diagRemoteFix').style.display='none'; refresh(); }
+  else toast(r.error || '还是没通');
 }
 
 async function diagRepair(){

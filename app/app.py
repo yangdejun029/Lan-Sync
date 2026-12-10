@@ -20,7 +20,7 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-APP_VERSION = "2.7.0"
+APP_VERSION = "2.7.1"
 CONFIG_DIR = Path(os.environ.get("CONFIG_DIR", "/config"))
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
 SSH_DIR = Path(os.environ.get("SSH_DIR", "/ssh"))
@@ -411,8 +411,26 @@ def diagnose_task(task_id):
     add("SSH 免密钥登录", authed, raw.splitlines()[-1] if raw else f"退出码 {p.returncode}")
     if not authed:
         kind, hint = _classify_ssh_error(raw)
+        can_fix = False
+        if kind == "auth":
+            try:
+                h = http_json(base + "/api/ssh_health", {}, timeout=10)
+                for it in (h.get("items") or []):
+                    add(it.get("name", ""), it.get("ok"), it.get("detail", ""), it.get("fix", ""))
+                can_fix = not h.get("ok")
+                log = h.get("log") or []
+                mine = local_ip()
+                hits = [l for l in log if mine in l or f"{SYNC_USER}@" in l and "publickey" in l.lower()]
+                add("对端 sshd 记录了本次连接", bool(hits),
+                    (hits[-1][:200] if hits else
+                     f"对端 sshd 日志里没有本次连接的任何记录 —— 说明 {host}:{port} 上应答的不是这个容器里的 sshd"
+                     "（旧容器没删干净，或者用了宿主机自带的 SSH）"),
+                    "" if hits else "把两台机器的 SSH_PORT 一起改成别的端口（例如 19723）后再试")
+            except Exception:
+                pass
         return {"ok": False, "steps": steps, "hint": hint, "kind": kind,
-                "need_repair": True if kind == "auth" else need_repair["v"]}
+                "need_repair": True if kind == "auth" else need_repair["v"],
+                "can_fix": can_fix}
 
     remote_dir = dst if direction in ("push", "both") else src
     q = subprocess.run(ssh_prefix(peer) + [
@@ -499,6 +517,130 @@ def repair_peer(peer_id, code):
     log_line("system", f"重新推送公钥到 {peer['name']}：{'成功' if ok else '公钥已送达但登录仍被拒'}")
     return {"ok": ok, "online": ok,
             "error": "" if ok else "公钥已送到对端，但对端 sshd 仍不认。对端可能拿的是旧版本（需重启）"}
+
+
+def _stat(path):
+    import grp
+    import pwd
+    import stat as _st
+    try:
+        st = os.stat(path)
+        try:
+            owner = pwd.getpwuid(st.st_uid).pw_name
+        except Exception:
+            owner = str(st.st_uid)
+        try:
+            grpname = grp.getgrgid(st.st_gid).gr_name
+        except Exception:
+            grpname = str(st.st_gid)
+        return _st.filemode(st.st_mode), f"{owner}:{grpname}"
+    except Exception as e:
+        return "", f"读不到（{e}）"
+
+
+def ssh_health():
+    """对端 sshd 到底认不认这把钥匙——把能查的事实全摊出来。"""
+    items = []
+    home = SSH_HOME.parent
+    ak = SSH_HOME / "authorized_keys"
+
+    def add(name, ok, detail, fix=""):
+        items.append({"name": name, "ok": bool(ok), "detail": str(detail)[:400], "fix": str(fix)[:300]})
+
+    mode, owner = _stat(home)
+    ok = owner.split(":")[0] == SYNC_USER and not (mode and mode[5:8].count("w"))
+    add("家目录属主与权限", ok, f"{home} {mode} {owner}", "点「自动修复对端」")
+
+    mode, owner = _stat(SSH_HOME)
+    ok = owner.split(":")[0] == SYNC_USER and not (mode and mode[5:8].count("w"))
+    add(".ssh 目录属主与权限", ok, f"{SSH_HOME} {mode} {owner}", "点「自动修复对端」")
+
+    mode, owner = _stat(ak)
+    ok = owner.split(":")[0] == SYNC_USER and mode.endswith("-------")
+    add("authorized_keys 属主与权限", ok, f"{ak} {mode} {owner}", "点「自动修复对端」")
+
+    try:
+        pw = [l for l in open("/etc/passwd", encoding="utf-8").read().splitlines()
+              if l.startswith(SYNC_USER + ":")]
+        home_field = pw[0].split(":")[5] if pw else ""
+        add("系统里的账号家目录", home_field == str(home), f"{SYNC_USER} 的家目录 = {home_field or '没找到该账号'}",
+            "点「自动修复对端」")
+    except Exception as e:
+        add("系统里的账号家目录", False, str(e))
+
+    try:
+        ps = subprocess.run(["pgrep", "-af", "sshd"], capture_output=True, text=True, timeout=8).stdout
+        ours = [l for l in ps.splitlines() if "sshd_config.lansync" in l]
+        add("sshd 用的是本程序的配置", bool(ours), (ours[0] if ours else ps.strip()[:200]) or "没找到 sshd 进程",
+            "点「自动修复对端」")
+    except Exception as e:
+        add("sshd 进程", False, str(e))
+
+    try:
+        ss = subprocess.run(["ss", "-ltnp"], capture_output=True, text=True, timeout=8).stdout
+        line = [l for l in ss.splitlines() if f":{SSH_PORT} " in l]
+        add(f"{SSH_PORT} 端口由本机 sshd 监听", bool(line) and "sshd" in (line[0] if line else ""),
+            (line[0].strip()[:200] if line else "没有进程监听这个端口"), "点「自动修复对端」")
+    except Exception:
+        pass
+
+    tail = []
+    try:
+        log = Path("/var/log/lansync-sshd.log")
+        if log.exists():
+            tail = [x.strip() for x in log.read_text("utf-8", "ignore").splitlines()[-40:] if x.strip()]
+            add("sshd 最近日志", True, " / ".join(x[:90] for x in tail[-3:]) or "（空）")
+        else:
+            add("sshd 日志文件", False, "没有 /tmp/tb/b/sshd.log", "点「自动修复对端」")
+    except Exception:
+        pass
+    return {"ok": all(x["ok"] for x in items), "items": items, "log": tail}
+
+
+def ssh_health_fix():
+    """权限/属主不对就掰回来，再重启一次 sshd。"""
+    home = SSH_HOME.parent
+    try:
+        import shutil as _sh
+        for path in (home, SSH_HOME, SSH_HOME / "authorized_keys"):
+            try:
+                _sh.chown(path, user=SYNC_USER)
+            except Exception:
+                pass
+        os.chmod(home, 0o755)
+    except Exception:
+        pass
+    try:
+        os.chmod(SSH_HOME, 0o700)
+        if (SSH_HOME / "authorized_keys").exists():
+            os.chmod(SSH_HOME / "authorized_keys", 0o600)
+    except Exception:
+        pass
+    apply_authorized_keys()
+    sshd_ctl("stop")
+    time.sleep(1)
+    sshd_ctl("start")
+    time.sleep(1)
+    return ssh_health()
+
+
+def fix_remote_sshd(peer_id):
+    with cfg_lock:
+        peer = next((p for p in cfg.get("peers", []) if p["id"] == peer_id), None)
+    if not peer:
+        return {"ok": False, "error": "对端不存在"}
+    base = f"http://{peer['host']}:{int(peer.get('web_port') or WEB_PORT)}"
+    try:
+        h = http_json(base + "/api/ssh_health_fix", {}, timeout=30)
+    except Exception as e:
+        return {"ok": False, "error": f"对端没响应：{e}"}
+    ok = peer_online(peer)
+    with cfg_lock:
+        peer["online"] = ok
+        save_config()
+    log_line("system", f"修复对端 sshd（{peer['name']}）：{'已通' if ok else '仍有问题'}")
+    return {"ok": ok, "peer_items": h.get("items", []),
+            "error": "" if ok else "对端配置改好了但登录仍被拒，把诊断结果发我"}
 
 
 def forget_host(peer_id):
@@ -959,6 +1101,12 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 return self.send_json({"ok": False, "error": str(e), "steps": []})
 
+        if p == "/api/ssh_health":
+            return self.send_json(ssh_health())
+
+        if p == "/api/ssh_health_fix":
+            return self.send_json(ssh_health_fix())
+
         if p == "/api/keys/fps":
             fps = authorized_fingerprints()
             return self.send_json({"ok": True, "keys": fps, "count": len(fps)})
@@ -972,6 +1120,12 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/api/keys/apply":
             ok = apply_authorized_keys()
             return self.send_json({"ok": ok, "error": "" if ok else "没有可用的公钥文件"})
+
+        if p == "/api/peers/fix_remote":
+            try:
+                return self.send_json(fix_remote_sshd(d.get("id", "")))
+            except Exception as e:
+                return self.send_json({"ok": False, "error": str(e)})
 
         if p == "/api/peers/repair":
             try:
