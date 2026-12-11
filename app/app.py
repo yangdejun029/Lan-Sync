@@ -22,7 +22,7 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-APP_VERSION = "2.22.0"
+APP_VERSION = "2.23.0"
 CONFIG_DIR = Path(os.environ.get("CONFIG_DIR", "/config"))
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
 SSH_DIR = Path(os.environ.get("SSH_DIR", "/ssh"))
@@ -2181,9 +2181,41 @@ class Handler(BaseHTTPRequestHandler):
 
         if p == "/api/logs":
             qs = self.path.split("?", 1)[1] if "?" in self.path else ""
-            tid = re.search(r"task=([^&]+)", qs)
-            tid = tid.group(1) if tid else "system"
-            return self.send_json({"task": tid, "lines": list(task_logs.get(tid, []))})
+            m = re.search(r"task=([^&]+)", qs)
+            tid = urllib.parse.unquote(m.group(1)) if m else "system"
+            ml = re.search(r"limit=(\d+)", qs)
+            limit = max(50, min(4000, int(ml.group(1)))) if ml else 800
+            if tid == "__all__":
+                merged = []
+                for k, buf in task_logs.items():
+                    merged.extend(list(buf))
+                # 每行自带 [MM-DD HH:MM:SS] 前缀，直接按时间串排序就是时间序
+                merged.sort(key=lambda x: x[:15])
+                return self.send_json({"task": tid, "lines": merged[-limit:]})
+            return self.send_json({"task": tid, "lines": list(task_logs.get(tid, []))[-limit:]})
+
+        if p == "/api/logs/export":
+            qs = self.path.split("?", 1)[1] if "?" in self.path else ""
+            m = re.search(r"task=([^&]+)", qs)
+            tid = urllib.parse.unquote(m.group(1)) if m else "system"
+            if tid == "__all__":
+                merged = []
+                for k, buf in task_logs.items():
+                    merged.extend(list(buf))
+                merged.sort(key=lambda x: x[:15])
+                text = "\n".join(merged)
+            else:
+                path = LOG_DIR / f"{re.sub(r'[^A-Za-z0-9_.-]', '_', str(tid))}.log"
+                text = path.read_text("utf-8", "ignore") if path.exists() else "\n".join(task_logs.get(tid, []))
+            body = (text or "暂无日志").encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Disposition",
+                             f'attachment; filename="lan-sync-log-{re.sub(r"[^A-Za-z0-9_.-]", "_", tid)}.txt"')
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         return self.send_json({"ok": False, "error": "not found"}, 404)
 
     def do_POST(self):
@@ -2584,6 +2616,25 @@ class Handler(BaseHTTPRequestHandler):
 
         if p == "/api/history/clear":
             return self.send_json({"ok": history_clear(d.get("task", ""))})
+
+        if p == "/api/logs/clear":
+            tid = str(d.get("task") or "system")
+            if tid == "__all__":
+                task_logs.clear()
+                try:
+                    for f in LOG_DIR.glob("*.log"):
+                        f.unlink()
+                except Exception:
+                    pass
+                return self.send_json({"ok": True})
+            task_logs.pop(tid, None)
+            try:
+                f = LOG_DIR / f"{re.sub(r'[^A-Za-z0-9_.-]', '_', tid)}.log"
+                if f.exists():
+                    f.unlink()
+            except Exception:
+                pass
+            return self.send_json({"ok": True})
 
         if p == "/api/notify/channel/save":
             ch = d.get("channel") or {}
