@@ -378,29 +378,32 @@
     <div class="card">
       <h3>同步通知</h3>
       <div class="switch" style="margin-bottom:14px">
-        <input type="checkbox" id="setNotify" onchange="saveNotifySilent()"><label for="setNotify">开启同步结果通知</label>
+        <input type="checkbox" id="setNotify" onchange="toggleNotifyMaster()"><label for="setNotify">开启通知（总开关）</label>
       </div>
+      <div class="hint" id="notifyStatus" style="margin:-6px 0 14px">—</div>
+      <div id="notifySubs">
       <label class="field"><span>通知范围</span>
-        <select id="setNotifyOn" onchange="saveNotifySilent()">
+        <select id="setNotifyOn" onchange="notifySubOn(this)">
           <option value="fail">只在失败时通知</option>
           <option value="all">每轮同步都通知</option>
         </select>
       </label>
-      <label class="field" style="margin:4px 0 14px"><span>连续失败几次才通知（中间不吵你）</span><input id="setFailStreak" type="number" min="1" max="50" onchange="saveNotifySilent()"></label>
+      <label class="field" style="margin:4px 0 14px"><span>连续失败几次才通知（中间不吵你）</span><input id="setFailStreak" type="number" min="1" max="50" onchange="notifySubOn(this)"></label>
       <div class="switch" style="margin:4px 0 6px">
-        <input type="checkbox" id="setOnStart" onchange="saveNotifySilent()"><label for="setOnStart">任务开始同步时也发一条（知道它动起来了）</label>
+        <input type="checkbox" id="setOnStart" onchange="notifySubOn(this)"><label for="setOnStart">任务开始同步时也发一条（知道它动起来了）</label>
       </div>
       <div class="switch" style="margin:4px 0 6px">
-        <input type="checkbox" id="setSkipEmpty" onchange="saveNotifySilent()"><label for="setSkipEmpty">这一轮 0 个文件就不发通知（没变化不用吵）</label>
+        <input type="checkbox" id="setSkipEmpty" onchange="notifySubOn(this)"><label for="setSkipEmpty">这一轮 0 个文件就不发通知（没变化不用吵）</label>
       </div>
       <div class="switch" style="margin:14px 0 6px">
-        <input type="checkbox" id="setDone" onchange="saveNotifySilent()"><label for="setDone">同步跑完后提醒「可以关机带走了」</label>
+        <input type="checkbox" id="setDone" onchange="notifySubOn(this)"><label for="setDone">同步跑完后提醒「可以关机带走了」</label>
       </div>
-      <label class="field" style="margin:6px 0 14px"><span>安静多少分钟后才发（防止 rsync 还在收尾）</span><input id="setDoneIdle" value="3" onchange="saveNotifySilent()"></label>
+      <label class="field" style="margin:6px 0 14px"><span>安静多少分钟后才发（防止 rsync 还在收尾）</span><input id="setDoneIdle" value="3" onchange="notifySubOn(this)"></label>
       <div class="switch" style="margin:14px 0 10px">
-        <input type="checkbox" id="setOffline" onchange="saveNotifySilent()"><label for="setOffline">对端离线提醒（设备关机或掉线太久时提醒我）</label>
+        <input type="checkbox" id="setOffline" onchange="notifySubOn(this)"><label for="setOffline">对端离线提醒（设备关机或掉线太久时提醒我）</label>
       </div>
-      <label class="field"><span>连续离线超过多少小时提醒</span><input id="setOfflineHours" value="24" onchange="saveNotifySilent()"></label>
+      <label class="field"><span>连续离线超过多少小时提醒</span><input id="setOfflineHours" value="24" onchange="notifySubOn(this)"></label>
+      </div>
       <h3 style="margin-top:18px">通知渠道</h3>
       <div id="chanList"></div>
       <div class="row" style="margin-top:10px">
@@ -634,6 +637,8 @@ async function refresh(){
   $('setDiag').checked = S.ui_diag !== false;
   $('setProgress').checked = S.progress_enabled !== false;
   renderChanList();
+  syncNotifySubs();
+  if ($('notifyStatus')) $('notifyStatus').textContent = notifyStatusText();
   $('setStartup').checked = !!S.startup_sync;
   if (document.activeElement !== $('setStartDelay')) $('setStartDelay').value = S.startup_delay ?? 15;
   $('setPortable').checked = !!S.portable_mode;
@@ -1201,6 +1206,38 @@ async function saveNotify(){
   }});
   toast(r.ok ? '已保存' : '保存失败'); refresh();
 }
+function syncNotifySubs(){
+  const on = $('setNotify').checked;
+  const box = $('notifySubs'); if (box) box.style.opacity = on ? 1 : 0.5;
+  ['setNotifyOn','setFailStreak','setOnStart','setSkipEmpty','setDone','setDoneIdle','setOffline','setOfflineHours']
+    .forEach(id=>{ const el = $(id); if (el) el.disabled = !on; });
+}
+
+function notifyStatusText(){
+  const nf = (S && S.notify) || {};
+  const chs = (nf.channels || []).filter(c=>c.enabled !== false);
+  const cnt = chs.length + ((!chs.length && nf.webhook) ? 1 : 0);
+  if (!nf.enabled) return '当前：总开关没开 —— 下面勾了什么都不会发出去。';
+  let t = `当前：已开启 · ${nf.on === 'all' ? '每轮都通知' : '只在失败时通知'} · ${cnt} 个渠道`;
+  if (!cnt) t += '（还没有渠道，先加一个）';
+  if (nf.last_sent) t += ` · 上次发送 ${fmtTime(nf.last_sent)}`;
+  return t;
+}
+
+function toggleNotifyMaster(){
+  syncNotifySubs();
+  saveNotifySilent();
+}
+
+function notifySubOn(el){
+  if (el && el.checked && !$('setNotify').checked){
+    $('setNotify').checked = true;
+    toast('已同时打开通知总开关');
+  }
+  syncNotifySubs();
+  saveNotifySilent();
+}
+
 async function testNotify(){
   const r = await api('/api/notify/test', {});
   toast(r.ok ? '测试消息已发送' : (r.error || '发送失败'));

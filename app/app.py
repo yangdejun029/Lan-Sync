@@ -22,7 +22,7 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-APP_VERSION = "2.20.0"
+APP_VERSION = "2.21.0"
 CONFIG_DIR = Path(os.environ.get("CONFIG_DIR", "/config"))
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
 SSH_DIR = Path(os.environ.get("SSH_DIR", "/ssh"))
@@ -465,6 +465,14 @@ def send_notify(text, title="lan-sync"):
             log_line("system", f"通知已发送：{name}")
         else:
             log_line("system", f"通知发送失败（{name}）：{err}")
+    if ok_any:
+        try:
+            with cfg_lock:
+                cfg.setdefault("notify", {})["last_sent"] = time.time()
+                cfg["notify"]["last_sent_text"] = text.splitlines()[0][:60]
+                save_config()
+        except Exception:
+            pass
     return ok_any
 
 
@@ -741,6 +749,19 @@ def mark_failed(task, result, msg):
             save_config()
     except Exception:
         pass
+
+
+def _size_bytes(s):
+    """把 rsync 的 "0"/"0 bytes"/"1.20M"/"3,110" 都换算成字节数；认不出来返回 -1。"""
+    m = re.match(r"^\s*([\d,]+(?:\.\d+)?)\s*([KMGTkmgt]?)", str(s or ""))
+    if not m:
+        return -1
+    try:
+        v = float(m.group(1).replace(",", ""))
+    except Exception:
+        return -1
+    unit = (m.group(2) or "").upper()
+    return v * {"": 1, "K": 1024, "M": 1024 ** 2, "G": 1024 ** 3, "T": 1024 ** 4}[unit]
 
 
 def fmt_bytes_rate(bps):
@@ -1126,10 +1147,15 @@ def run_task(task_id, manual=False):
     status = task_status.setdefault(task_id, {})
     status.update({"state": "running", "started": time.time()})
     _n = cfg.get("notify") or {}
-    if _n.get("enabled") and _n.get("on_start"):
-        send_notify(f"🔄 开始同步\n设备：{cfg['node_name']}\n任务：{task.get('name')}\n"
-                    f"路径：{task['src']} ↔ {peer['name']}:{task.get('dst') or task['src']}\n"
-                    f"时间：{time.strftime('%Y-%m-%d %H:%M')}")
+    if _n.get("on_start"):
+        if not _n.get("enabled"):
+            log_line(task_id, "开始通知没发：设置里的「开启通知」总开关还没打开")
+        elif not notify_channels():
+            log_line(task_id, "开始通知没发：还没有配置任何通知渠道")
+        else:
+            send_notify(f"🔄 开始同步\n设备：{cfg['node_name']}\n任务：{task.get('name')}\n"
+                        f"路径：{task['src']} ↔ {peer['name']}:{task.get('dst') or task['src']}\n"
+                        f"时间：{time.strftime('%Y-%m-%d %H:%M')}")
     try:
         direction = task.get("direction", "push")
         if not Path(task["src"]).is_dir():
@@ -1139,6 +1165,7 @@ def run_task(task_id, manual=False):
             raise RuntimeError(f"方向配置不合法：{direction}")
 
         total_files, total_size, last_code, ok, err = 0, "0", 0, True, ""
+        deleted_total = 0
         for step_no, (label, args) in enumerate(cmds, 1):
             log_line(task_id, f"开始：{label}")
             status.update({"state": "running", "step": label, "step_no": step_no,
@@ -1189,6 +1216,11 @@ def run_task(task_id, manual=False):
                 return {"ok": False, "cancelled": True}
             f1, s1 = parse_stats(out)
             total_files += f1
+            try:
+                _m = re.search(r"Number of deleted files:\s*([\d,]+)", out)
+                deleted_total += int(_m.group(1).replace(",", "")) if _m else 0
+            except Exception:
+                pass
             last_code = code
             keep = [l for l in out.splitlines() if re.search(
                 r"transferred file size|regular files transferred|error|denied|failed|No space|Broken pipe", l, re.I)]
@@ -1249,7 +1281,8 @@ def run_task(task_id, manual=False):
 
         # 通知：失败按「连续失败几次才通知」；成功按设置（all = 成功也发）
         n = cfg.get("notify") or {}
-        empty_round = (total_files == 0 and str(total_size) in ("0", "0 bytes", "0.00"))
+        # 空轮判定：文件数 0 且字节数确实为 0；只有删除动作的轮次不算"没变化"
+        empty_round = (total_files == 0 and _size_bytes(total_size) == 0 and deleted_total == 0)
         try:
             threshold = max(1, min(50, int(n.get("fail_threshold") or 3)))
         except Exception:
