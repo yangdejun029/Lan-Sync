@@ -142,6 +142,65 @@
   .linkbtn{background:none;border:0;color:var(--blue);font-size:12.5px;font-weight:650;cursor:pointer;padding:2px 0}
   .iconbtn{margin-left:auto;border:1px solid var(--line);background:var(--card);color:var(--muted);
     width:34px;height:34px;border-radius:10px;cursor:pointer;font-size:15px}
+
+  /* ===== 左侧固定侧栏布局 ===== */
+  body{padding-left:200px}
+  nav{position:fixed;left:0;top:0;bottom:0;height:100vh;width:200px;padding:14px 12px;display:flex;
+    flex-direction:column;gap:3px;background:var(--card);border-right:1px solid var(--line);z-index:40;overflow-y:auto}
+  .navbrand{display:flex;align-items:center;gap:10px;padding:4px 8px 14px}
+  .navbrand .brand{font-weight:700;font-size:15px;letter-spacing:.2px}
+  nav button{text-align:left;border:0;background:transparent;color:var(--muted);font-size:13.5px;
+    padding:10px 12px;border-radius:10px;cursor:pointer;font-weight:600;display:flex;align-items:center;gap:10px}
+  nav button .ico{width:16px;text-align:center;font-size:14px;opacity:.8}
+  nav button.on{background:var(--blue-soft);color:var(--blue)}
+  nav button:hover{background:var(--bg)}
+  .navbadge{margin-left:auto;font-size:11px;font-weight:800;background:var(--red);color:#fff;
+    border-radius:99px;padding:1px 7px;line-height:1.5}
+  .navbadge.gray{background:#eef2f7;color:var(--muted)}
+  [data-theme="dark"] .navbadge.gray{background:#22303e}
+  /* 概览状态条 */
+  .stats{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:14px}
+  .stat{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:12px 15px}
+  .stat span{font-size:12px;color:var(--muted);font-weight:600}
+  .stat b{display:block;font-size:20px;font-weight:750;margin-top:3px;line-height:1.25}
+  .stat b.err{color:var(--red)} .stat b.ok{color:var(--green)} .stat b.run{color:var(--amber)}
+  /* 设置页内部分区 */
+  .subnav{position:sticky;top:64px;z-index:9;display:flex;gap:8px;overflow-x:auto;padding:8px 0 12px;
+    background:linear-gradient(var(--bg) 70%,transparent)}
+  .subnav button{border:1px solid var(--line);background:var(--card);color:var(--muted);font-size:12.5px;
+    font-weight:650;padding:6px 12px;border-radius:99px;cursor:pointer;white-space:nowrap}
+  .subnav button:hover{border-color:#cfd8e3;color:var(--text)}
+  .card[id^="s-"]{scroll-margin-top:74px}
+  .saved{font-size:11.5px;color:var(--green);font-weight:600;opacity:0;transition:opacity .3s;margin-left:auto}
+  .saved.on{opacity:1}
+  /* 任务卡折叠 */
+  .tbody.hide{display:none}
+  .tsum{font-size:12.5px;color:var(--muted);margin-top:5px;word-break:break-all}
+  /* 历史 */
+  .hrow{border:1px solid var(--line);border-radius:11px;padding:10px 12px;margin-bottom:8px;cursor:pointer}
+  .hrow:hover{border-color:#cfd8e3}
+  .hrow .top{display:flex;align-items:center;gap:10px;font-size:13px;font-weight:600;flex-wrap:wrap}
+  .hrow .meta{font-size:12px;color:var(--muted);margin-top:3px}
+  .hrow .files{margin-top:8px;border-top:1px dashed var(--line);padding-top:8px;font:12px/1.7 ui-monospace,Menlo,monospace;
+    max-height:240px;overflow:auto;word-break:break-all}
+  .hrow .files .op{display:inline-block;min-width:38px;color:var(--muted)}
+  /* 顶部提示条 */
+  .toast{position:fixed;left:50%;top:70px;bottom:auto;transform:translate(-50%,-14px);background:#12884f;color:#fff;
+    padding:11px 18px;border-radius:11px;font-size:13px;font-weight:600;opacity:0;transition:.25s;pointer-events:none;
+    z-index:150;box-shadow:0 10px 26px rgba(12,30,20,.22);max-width:min(92vw,520px)}
+  .toast.on{opacity:1;transform:translate(-50%,0)}
+  .toast.err{background:#b42323}
+  @media(max-width:900px){
+    body{padding-left:0}
+    nav{position:sticky;top:0;bottom:auto;height:auto;width:auto;flex-direction:row;padding:8px 10px;gap:6px;
+      border-right:0;border-bottom:1px solid var(--line);overflow-x:auto}
+    .navbrand{display:none}
+    nav button{padding:8px 12px;white-space:nowrap}
+    nav button .ico{display:none}
+    header{position:static}
+    .subnav{top:0}
+    .stats{grid-template-columns:repeat(2,1fr)}
+  }
   /* 手机 */
   @media(max-width:900px){ .dash{grid-template-columns:1fr} }
   @media(max-width:640px){
@@ -178,23 +237,28 @@
   </div>
 </div>
 <header>
-  <div class="logo">LS</div>
-  <div class="brand">lan-sync 控制台</div>
   <span class="selfchip"><em>本机</em><b id="hdrNode">加载中…</b></span>
   <span class="pill gray" id="hdrIp">—</span>
   <button class="iconbtn" id="themeBtn" onclick="toggleTheme()" title="切换深色 / 浅色">◐</button>
 </header>
 <div class="banner" id="banner"><span id="bannerText"></span><button onclick="hideBanner()">✕</button></div>
 <nav>
-  <button data-tab="overview" class="on">概览</button>
-  <button data-tab="tasks">同步任务</button>
-  <button data-tab="pair">设备配对</button>
-  <button data-tab="logs">日志</button>
-  <button data-tab="settings">设置</button>
+  <div class="navbrand"><div class="logo">LS</div><div class="brand">lan-sync</div></div>
+  <button data-tab="overview" class="on"><span class="ico">▤</span>概览</button>
+  <button data-tab="tasks"><span class="ico">⇅</span>同步任务<span class="navbadge gray" id="navBadge"></span></button>
+  <button data-tab="pair"><span class="ico">⚯</span>设备配对</button>
+  <button data-tab="logs"><span class="ico">☰</span>日志</button>
+  <button data-tab="settings"><span class="ico">⚙</span>设置</button>
 </nav>
 <main>
   <!-- 概览 -->
   <section id="tab-overview">
+    <div class="stats">
+      <div class="stat"><span>任务</span><b id="stTasks">0</b></div>
+      <div class="stat"><span>正在跑</span><b id="stRun">0</b></div>
+      <div class="stat"><span>失败</span><b id="stErr">0</b></div>
+      <div class="stat"><span>对端在线</span><b id="stPeer">0</b></div>
+    </div>
     <div class="dash">
       <div class="card">
         <h3>本机 <span class="pill">你正在看的这台</span></h3>
@@ -229,6 +293,9 @@
         <span>同步任务</span>
         <button class="btn primary" onclick="openTask()">+ 新建任务</button>
       </h3>
+      <div class="row" style="gap:8px;margin:4px 0 10px">
+        <input id="taskSearch" placeholder="搜索任务名或路径" oninput="onTaskSearch()" style="flex:1;min-width:160px">
+      </div>
       <div id="taskFilter" class="row" style="gap:8px;margin:4px 0 14px;flex-wrap:wrap"></div>
       <div id="taskList"></div>
     </div>
@@ -298,19 +365,29 @@
 
   <!-- 设置 -->
   <section id="tab-settings" hidden>
-    <div class="card">
-      <h3>基本设置</h3>
-      <label class="field"><span>设备名（对方会看到这个名字）</span><input id="setName"></label>
+    <div class="subnav">
+      <button onclick="jumpTo('s-basic')">基本</button>
+      <button onclick="jumpTo('s-sec')">公网与安全</button>
+      <button onclick="jumpTo('s-mobile')">移动使用</button>
+      <button onclick="jumpTo('s-auth')">登录保护</button>
+      <button onclick="jumpTo('s-notify')">通知</button>
+      <button onclick="jumpTo('s-ui')">界面偏好</button>
+      <button onclick="jumpTo('s-env')">运行环境</button>
+      <button onclick="jumpTo('s-key')">公钥</button>
+    </div>
+    <div class="card" id="s-basic">
+      <h3>基本设置 <span class="saved" id="svBasic"></span></h3>
+      <label class="field"><span>设备名（对方会看到这个名字，改完离开输入框即保存）</span>
+        <input id="setName" onchange="saveSettings(true)"></label>
       <div class="switch" style="margin-bottom:14px">
-        <input type="checkbox" id="setRecv"><label for="setRecv">允许其他设备把数据推送到本机</label>
+        <input type="checkbox" id="setRecv" onchange="saveSettings(true)"><label for="setRecv">允许其他设备把数据推送到本机</label>
       </div>
       <div class="row">
-        <button class="btn primary" onclick="saveSettings()">保存</button>
         <button class="btn" onclick="regenCode()">重新生成配对码</button>
       </div>
     </div>
-    <div class="card">
-      <h3>公网与安全</h3>
+    <div class="card" id="s-sec">
+      <h3>公网与安全 <span class="saved" id="svSec"></span></h3>
       <div class="switch" style="margin-bottom:6px">
         <input type="checkbox" id="setLocalOnly" onchange="saveSec()"><label for="setLocalOnly">只允许内网 / VPN 访问控制台（公网地址直接拒绝）</label>
       </div>
@@ -330,8 +407,8 @@
       </div>
       <div class="hint" style="margin-top:10px">只在“这一轮失败”之后生效，成功一次就清零；便携模式下等对端上线不算失败，不会触发重试。</div>
     </div>
-    <div class="card">
-      <h3>移动使用（两地搬机器）</h3>
+    <div class="card" id="s-mobile">
+      <h3>移动使用（两地搬机器） <span class="saved" id="svMobile"></span></h3>
       <div class="switch" style="margin-bottom:6px">
         <input type="checkbox" id="setStartup" onchange="saveMobile(true)"><label for="setStartup">开机即同步：插电开机后，一发现对端上线就先跑一轮</label>
       </div>
@@ -340,12 +417,9 @@
         <input type="checkbox" id="setPortable" onchange="saveMobile(true)"><label for="setPortable">便携模式：找不到对端时不报错、不刷日志、不发离线提醒，只显示「等待上线」</label>
       </div>
       <div class="hint">开机即同步会先探端口，连不上就按 10s / 20s / 30s / 60s 退避重试，连上立刻跑一轮，之后交回正常间隔。</div>
-      <div class="row" style="margin-top:12px">
-        <button class="btn primary" onclick="saveMobile()">保存</button>
-      </div>
     </div>
-    <div class="card">
-      <h3>登录保护</h3>
+    <div class="card" id="s-auth">
+      <h3>登录保护 <span class="saved" id="svAuth"></span></h3>
       <div class="switch" style="margin-bottom:12px">
         <input type="checkbox" id="setAuth" onchange="toggleAuthWarn()"><label for="setAuth">打开后访问控制台要先登录</label>
       </div>
@@ -357,16 +431,16 @@
       </div>
       <div class="hint" id="authHint">忘了密码怎么办：在 compose 里给容器加环境变量 <code>DISABLE_AUTH: "1"</code> 重启，进控制台改完密码再把这个变量删掉。</div>
     </div>
-    <div class="card">
-      <h3>运行环境自检</h3>
+    <div class="card" id="s-env">
+      <h3>运行环境自检 <span class="saved" id="svEnv"></span></h3>
       <div id="selfcheckBody"><div class="empty">检查中…</div></div>
       <div class="row" style="margin-top:10px">
         <button class="btn" onclick="loadSelfcheck()">重新检查</button>
       </div>
       <div class="hint">主要看三个目录有没有真的挂到宿主机上——没挂的话容器一重建，配对记录和任务就没了。</div>
     </div>
-    <div class="card">
-      <h3>界面偏好</h3>
+    <div class="card" id="s-ui">
+      <h3>界面偏好 <span class="saved" id="svUi"></span></h3>
       <div class="switch"><input type="checkbox" id="setBrowse" onchange="savePrefs()"><label for="setBrowse">任务里显示「浏览」按钮（图形化选目录，不用手打路径）</label></div>
       <div class="hint">纯界面辅助，不发网络请求、不改任何数据；关掉后只能手动输入路径。</div>
       <div class="switch"><input type="checkbox" id="setDiag" onchange="savePrefs()"><label for="setDiag">任务卡片上显示「诊断」按钮（连不上时一键定位原因）</label></div>
@@ -375,8 +449,8 @@
       <div class="hint">开启后 rsync 会额外输出进度（<code>--info=progress2</code>），任务卡片上能看到实时百分比、速度和剩余时间；关掉就只有"同步中"三个字。</div>
       <div class="hint" style="margin-top:12px">这一栏改完立刻生效并保存，不用再点按钮。</div>
     </div>
-    <div class="card">
-      <h3>同步通知</h3>
+    <div class="card" id="s-notify">
+      <h3>同步通知 <span class="saved" id="svNotify"></span></h3>
       <div class="switch" style="margin-bottom:14px">
         <input type="checkbox" id="setNotify" onchange="toggleNotifyMaster()"><label for="setNotify">开启通知（总开关）</label>
       </div>
@@ -413,8 +487,8 @@
       <div class="hint">微信没有官方的群机器人。想在微信里收到，用「企业微信群机器人」，或者 Server酱 / PushPlus（推到微信服务号）。同一条消息会发给下面所有启用的渠道。</div>
       <div class="hint">上面这些开关改完立刻保存，不用再点按钮。</div>
     </div>
-    <div class="card">
-      <h3>本机公钥</h3>
+    <div class="card" id="s-key">
+      <h3>本机公钥 <span class="saved" id="svKey"></span></h3>
       <div class="mono" id="setPub">—</div>
       <div class="row" style="margin-top:10px">
         <button class="btn" onclick="copyPub()">复制</button>
@@ -436,8 +510,8 @@
   <div class="modal">
     <h3 id="mTitle">新建同步任务</h3>
     <label class="field"><span>任务名</span><input id="fName" placeholder="例如：照片备份"></label>
-    <label class="field"><span>本机目录（这台机器上，容器内路径，默认挂载点 /data）</span>
-      <div class="row" style="gap:8px"><input id="fSrc" placeholder="/data/photos" style="flex:1">
+    <label class="field"><span id="fSrcLabel">源目录（本机，容器内路径）</span>
+      <div class="row" style="gap:8px"><input id="fSrc" placeholder="/data/photos" style="flex:1" oninput="updateTwinBtn()">
         <button class="btn browseBtn" onclick="openPicker('fSrc')" style="white-space:nowrap">浏览</button></div>
     </label>
     <label class="field"><span>同步方向</span>
@@ -449,15 +523,18 @@
     </label>
     <div class="hint" id="dirHint" style="margin:-6px 0 12px"></div>
     <label class="field"><span>目标设备</span><select id="fPeer"></select></label>
-    <label class="field"><span>对方目录（对端那台机器上，留空则与源目录相同）</span>
-      <div class="row" style="gap:8px"><input id="fDst" placeholder="/data/photos" style="flex:1">
-        <button class="btn browseBtn" onclick="openPicker('fDst')" style="white-space:nowrap">浏览</button></div>
-      <div class="hint" style="margin-top:6px">这里浏览的是本机目录；对方路径按名字对应，一般填与上面一致的路径。</div>
+    <label class="field"><span id="fDstLabel">目标目录（对端机器上，留空则与源目录相同）</span>
+      <div class="row" style="gap:8px"><input id="fDst" placeholder="/data/photos" style="flex:1" oninput="updateTwinBtn()">
+        <button class="btn browseBtn" onclick="openPicker('fDst')" style="white-space:nowrap">浏览</button>
+        <button class="btn" id="mkTwinBtn" onclick="mkTwinDir()" style="white-space:nowrap;display:none">在这边建同名目录</button></div>
+      <div class="hint" style="margin-top:6px" id="dstHint">「浏览」会连到对端那台机器上列目录，选的是对方的路径。</div>
     </label>
     <label class="field"><span>检查间隔（秒）</span><input id="fInt" value="300"></label>
     <label class="field"><span>排除规则（空格分隔）</span><input id="fExc" placeholder=".DS_Store @eaDir ._*"></label>
     <div class="switch" style="margin-bottom:10px"><input type="checkbox" id="fSkipTemp" checked onchange="$('fTempWrap').style.display=this.checked?'':'none'"><label for="fSkipTemp">跳过下载器没写完的文件（同步时不会把半截文件搬走）</label></div>
     <label class="field" id="fTempWrap"><span>不同步的扩展名（空格分隔，可加自己的）</span><input id="fTempPat" placeholder=".!qB .part .tmp .aria2"></label>
+    <div class="switch" style="margin-bottom:10px"><input type="checkbox" id="fHist"><label for="fHist">记录每轮文件明细（历史里能看具体哪些文件变了）</label></div>
+    <div class="hint" style="margin:-4px 0 12px">默认关闭。开启后 rsync 会额外输出每个变更项，几十万小文件的任务会多一点日志量；关着时历史只记时间、数量、结果。</div>
     <div class="switch" style="margin-bottom:6px"><input type="checkbox" id="fResume"><label for="fResume">断点续传（中断后从上次停下的地方接着传）</label></div>
     <div class="hint" style="margin:-2px 0 12px">跨公网或链路不稳时打开，几十 G 的文件断了不用从头再来。半截文件放在 <code>.rsync-partial</code> 目录里，完成才落到正式位置。局域网里开着也没坏处，只是每轮多几次 stat。</div>
     <div class="hint" style="margin:-6px 0 14px">内置已经挡住：qBittorrent 的 <code>.!qB</code>、uTorrent 的 <code>.!ut</code>、Transmission/Deluge 的 <code>.part</code>、aria2 的 <code>.aria2</code>、群晖 Download Station 的 <code>.downloading</code>，以及 <code>.tmp</code>。上面填的后缀会追加，只写 <code>.xxx</code> 也会自动当成 <code>*.xxx</code>。</div>
@@ -504,6 +581,22 @@
   </div>
 </div>
 
+<div class="mask" id="histMask">
+  <div class="modal" style="width:min(780px,100%)">
+    <h3 style="display:flex;align-items:center">
+      <span id="histTitle">任务历史</span>
+      <span class="row" style="margin-left:auto;gap:6px">
+        <button class="btn" onclick="exportHistory()">导出</button>
+        <button class="btn danger" onclick="clearHistory()">清空</button>
+      </span>
+    </h3>
+    <div class="hint" id="histHint" style="margin:-8px 0 12px"></div>
+    <div id="histBody" class="empty">加载中…</div>
+    <div class="row" style="justify-content:flex-end;margin-top:14px">
+      <button class="btn" onclick="$('histMask').classList.remove('on')">关闭</button>
+    </div>
+  </div>
+</div>
 <div class="mask" id="diagMask">
   <div class="modal" style="width:640px">
     <h3>连接诊断</h3>
@@ -523,7 +616,7 @@
 
 <div class="mask" id="picker">
   <div class="modal">
-    <h3>选择目录</h3>
+    <h3 id="pkTitle">选择目录</h3>
     <div class="row" style="margin-bottom:10px;gap:8px">
       <button class="btn" onclick="pkUp()" id="pkUpBtn">↑ 上一级</button>
       <div class="mono" id="pkPath" style="flex:1">/data</div>
@@ -548,9 +641,24 @@
 let S = null, editing = null, timer = null;
 
 const $ = id => document.getElementById(id);
-function toast(msg){
-  const t = $('toast'); t.textContent = msg; t.classList.add('on');
-  clearTimeout(t._h); t._h = setTimeout(()=>t.classList.remove('on'), 2200);
+function toast(msg, kind){
+  const t = $('toast');
+  t.textContent = msg;
+  t.className = 'toast on' + (kind === 'err' ? ' err' : '');
+  clearTimeout(t._h);
+  t._h = setTimeout(()=>{ t.className = 'toast' + (kind === 'err' ? ' err' : ''); }, kind === 'err' ? 4200 : 2500);
+}
+/* 卡片角落的「已保存 · 时:分」 */
+function markSaved(id){
+  const el = $(id); if (!el) return;
+  const d = new Date(), p = n => String(n).padStart(2, '0');
+  el.textContent = '已保存 · ' + p(d.getHours()) + ':' + p(d.getMinutes());
+  el.classList.remove('on'); void el.offsetWidth; el.classList.add('on');
+  clearTimeout(el._h); el._h = setTimeout(()=>el.classList.remove('on'), 2600);
+}
+function jumpTo(id){
+  const el = $(id);
+  if (el) el.scrollIntoView({behavior:'smooth', block:'start'});
 }
 async function api(path, data){
   const r = await fetch(path, data ? {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(data)} : {});
@@ -559,8 +667,10 @@ async function api(path, data){
   return r.json();
 }
 let prevRuns = {};
-const detailOpen = new Set();
-function toggleDetail(id){ detailOpen.has(id) ? detailOpen.delete(id) : detailOpen.add(id); refresh(); }
+const openCards = new Set();
+function toggleDetail(id){ openCards.has(id) ? openCards.delete(id) : openCards.add(id); refresh(); }
+let taskQuery = '';
+function onTaskSearch(){ taskQuery = ($('taskSearch').value||'').trim().toLowerCase(); refresh(); }
 function copyText(txt){
   const done = ()=>toast('已复制');
   if (navigator.clipboard && window.isSecureContext){
@@ -580,7 +690,8 @@ function showBanner(text, kind){
   $('bannerText').textContent = text;
   b.className = 'banner on ' + (kind || '');
   clearTimeout(bannerTimer);
-  bannerTimer = setTimeout(hideBanner, 8000);
+  // 失败常驻，点 ✕ 才消失；成功 8 秒后自己走
+  if (kind !== 'err') bannerTimer = setTimeout(hideBanner, 8000);
 }
 function hideBanner(){ $('banner').className = 'banner '; }
 
@@ -704,6 +815,21 @@ async function refresh(){
 
   const tasks = S.tasks || [];
   $('ovTaskCount').textContent = tasks.length;
+  const _st = S.status || {};
+  const _runN = tasks.filter(t=>{const x=_st[t.id]||{}; return x.running || x.state==='running';}).length;
+  const _errN = tasks.filter(t=>t.last_result==='error').length;
+  const _onN = (S.peers||[]).filter(p=>p.online).length;
+  const _set = (id, v, cls) => { const el=$(id); if(el){ el.textContent=v; el.className=cls||''; } };
+  _set('stTasks', tasks.length);
+  _set('stRun', _runN, _runN?'run':'');
+  _set('stErr', _errN, _errN?'err':'');
+  _set('stPeer', _onN + '/' + (S.peers||[]).length, _onN?'ok':'');
+  const nb = $('navBadge');
+  if (nb){
+    if (_runN){ nb.textContent = _runN; nb.className = 'navbadge'; }
+    else if (_errN){ nb.textContent = _errN; nb.className = 'navbadge'; }
+    else { nb.textContent = tasks.length ? String(tasks.length) : ''; nb.className = 'navbadge gray'; }
+  }
   const lastT = tasks.filter(t=>t.last_run).sort((a,b)=>b.last_run-a.last_run)[0];
   $('ovLast').textContent = lastT ? fmtTime(lastT.last_run) : '—';
   const anyRunning = Object.values(S.status||{}).some(x=>x && (x.running || x.state==='running'));
@@ -765,7 +891,8 @@ async function refresh(){
     `<button class="btn ${taskFilter===k?'primary':''}" onclick="setTaskFilter('${k}')">${label} <span style="opacity:.65">${counts[k]}</span></button>`
   ).join('');
 
-  const visible = withState.filter(x => taskFilter==='all' || x.key===taskFilter);
+  const visible = withState.filter(x => (taskFilter==='all' || x.key===taskFilter) &&
+    (!taskQuery || ((x.t.name||'') + ' ' + (x.t.src||'') + ' ' + (x.t.dst||'')).toLowerCase().includes(taskQuery)));
   $('taskList').innerHTML = visible.length ? visible.map(({t,st,key})=>{
     const peer = peers.find(p=>p.id===t.peer_id);
     let badge = '<span class="badge off">未启用</span>';
@@ -784,6 +911,7 @@ async function refresh(){
         <div class="${scanning?'indet':''}" style="height:100%;width:${scanning?100:pct}%;${scanning?'':'background:linear-gradient(90deg,#4b7bec,#2ecc71);transition:width .4s'}"></div>
       </div>
       <div class="s" style="margin-top:2px">${esc(st.phase||'准备中')}${scanning?'':' · '+pct+'%'}${st.speed?' · '+esc(st.speed):''}${st.eta?' · 剩 '+esc(st.eta):''}${st.files_total?' · 文件 '+st.files_done+'/'+st.files_total:''}${(st.started&&S.now)?' · 已等 '+Math.max(0,Math.round(S.now-st.started))+'s':(st.elapsed?' · 已等 '+st.elapsed+'s':'')}${st.step_total>1?' · 第'+st.step_no+'/'+st.step_total+'步':''}</div>` : '';
+    const open = openCards.has(t.id);
     return `<div class="item">
       <div class="t">${esc(t.name)} ${badge}
         <span style="margin-left:auto" class="row">
@@ -791,19 +919,23 @@ async function refresh(){
             ? `<button class="btn danger" onclick="cancelTask('${t.id}')">停止</button>`
             : `<button class="btn" onclick="runTask('${t.id}')">立即同步</button>`}
           <button class="btn" onclick="togglePause('${t.id}', ${t.paused?1:0})">${t.paused?'恢复':'暂停'}</button>
+          <button class="btn" onclick="openHistory('${t.id}')">历史</button>
           <button class="btn diagBtn" onclick="diagTask('${t.id}')">诊断</button>
           <button class="btn" onclick="openTask('${t.id}')">编辑</button>
           <button class="btn danger" onclick="delTask('${t.id}')">删除</button>
         </span></div>
-      ${routeHtml(t, peer)}
+      <div class="tsum">每 ${t.interval}s · 上次 ${fmtTime(t.last_run)} · ${t.last_files||0} 个文件 / ${t.last_size||'0'} · 下次 ${nextRunText(t, st)}</div>
       ${progress}
-      ${t.last_result==='error' && t.last_error ? `<div class="s" style="color:var(--red)">原因：${esc(t.last_error)} <button class="linkbtn" data-copy="${esc(t.last_error)}">复制</button></div>` : ''}
-      <div class="detail ${detailOpen.has(t.id) ? '' : 'hide'}">
-        <div class="s">每 ${t.interval}s · ${dirLabel(t)}${t.keep_versions?' · 留档 '+ (t.keep_days||7) +' 天':''}</div>
-        <div class="s">上次：${fmtTime(t.last_run)} · ${t.last_files||0} 个文件 / ${t.last_size||'0'}${t.last_code && t.last_code!==0 && t.last_code!==24 ? ' · 退出码 '+t.last_code : ''}</div>
-        <div class="s">下次：${nextRunText(t, st)}</div>
+      <div class="tbody ${open ? '' : 'hide'}">
+        ${routeHtml(t, peer)}
+        ${t.last_result==='error' && t.last_error ? `<div class="s" style="color:var(--red)">原因：${esc(t.last_error)} <button class="linkbtn" data-copy="${esc(t.last_error)}">复制</button></div>` : ''}
+        <div class="detail">
+          <div class="s">方向：${dirLabel(t)}${t.keep_versions?' · 留档 '+ (t.keep_days||7) +' 天':''}${t.hist_files?' · 记录文件明细':''}</div>
+          <div class="s">上次：${fmtTime(t.last_run)} · ${t.last_files||0} 个文件 / ${t.last_size||'0'}${t.last_code && t.last_code!==0 && t.last_code!==24 ? ' · 退出码 '+t.last_code : ''}</div>
+          <div class="s">下次：${nextRunText(t, st)}</div>
+        </div>
       </div>
-      <button class="linkbtn" style="margin-top:4px" onclick="toggleDetail('${t.id}')">${detailOpen.has(t.id) ? '收起 ▲' : '详情 ▾'}</button>
+      <button class="linkbtn" style="margin-top:4px" onclick="toggleDetail('${t.id}')">${open ? '收起 ▲' : '展开 ▾'}</button>
     </div>`;
   }).join('') : '<div class="empty">还没有任务，点右上角新建一个</div>';
   document.querySelectorAll('[data-copy]').forEach(b=>{ b.onclick = ()=>copyText(b.dataset.copy); });
@@ -818,6 +950,62 @@ async function refresh(){
       return `<option value="${id}">${esc(t?t.name:id)}</option>`;
     }).join('');
   }
+}
+
+/* ---------- 任务历史 ---------- */
+let histTask = '', histEntries = [];
+const histOpen = new Set();
+
+async function openHistory(id){
+  histTask = id; histOpen.clear();
+  $('histMask').classList.add('on');
+  $('histTitle').textContent = '任务历史';
+  $('histBody').innerHTML = '<div class="empty">加载中…</div>';
+  await loadHistory();
+}
+async function loadHistory(){
+  const r = await api('/api/history?task=' + encodeURIComponent(histTask));
+  if (!r.ok) { $('histBody').innerHTML = `<div class="empty">${esc(r.error||'读取失败')}</div>`; return; }
+  histEntries = r.entries || [];
+  $('histTitle').textContent = '任务历史 · ' + (r.name || histTask);
+  $('histHint').textContent = r.hist_files
+    ? '共 ' + histEntries.length + ' 轮（最多保留 200 轮）。点一条展开看具体文件。'
+    : '共 ' + histEntries.length + ' 轮（最多保留 200 轮）。这个任务没开「记录每轮文件明细」，所以只看得到时间和数量。';
+  renderHistory();
+}
+function renderHistory(){
+  if (!histEntries.length){
+    $('histBody').innerHTML = '<div class="empty">还没有历史记录，跑一轮就有了</div>';
+    return;
+  }
+  $('histBody').innerHTML = histEntries.map((e, i) => {
+    const t = new Date((e.t0 || 0) * 1000);
+    const p = n => String(n).padStart(2, '0');
+    const when = `${p(t.getMonth()+1)}-${p(t.getDate())} ${p(t.getHours())}:${p(t.getMinutes())}`;
+    const dur = e.dur >= 60 ? `${Math.floor(e.dur/60)} 分 ${e.dur%60} 秒` : `${e.dur||0} 秒`;
+    const state = e.ok ? '<span class="badge ok">成功</span>' : '<span class="badge err">失败</span>';
+    const op = histOpen.has(i);
+    const items = e.items || [];
+    const more = (e.items_total || 0) > items.length ? `<div class="op">…另有 ${e.items_total - items.length} 个未列出</div>` : '';
+    const files = items.length ? `<div class="files">${items.map(x=>`<div><span class="op">${esc(x.op)}</span>${esc(x.path)}</div>`).join('')}${more}</div>` : '';
+    return `<div class="hrow" onclick="toggleHist(${i})">
+      <div class="top">${when} ${state}
+        <span style="font-weight:500;color:var(--muted)">${e.files||0} 个文件 / ${esc(e.size||'0')}${e.deleted?` · 删除 ${e.deleted}`:''} · 用时 ${dur}</span>
+        ${items.length?`<span class="linkbtn" style="margin-left:auto">${op?'收起':'看文件'}</span>`:''}
+      </div>
+      ${e.error?`<div class="meta" style="color:var(--red)">退出码 ${e.code||''} · ${esc(e.error)}</div>`:''}
+      ${e.empty?'<div class="meta">本轮没有文件变化</div>':''}
+      ${op?files:''}
+    </div>`;
+  }).join('');
+}
+function toggleHist(i){ histOpen.has(i) ? histOpen.delete(i) : histOpen.add(i); renderHistory(); }
+function exportHistory(){ if (histTask) window.open('/api/history/export?task=' + encodeURIComponent(histTask), '_blank'); }
+async function clearHistory(){
+  if (!confirm('清空这个任务的历史记录？只删本机记录，不影响已同步的文件。')) return;
+  const r = await api('/api/history/clear', {task: histTask});
+  if (!r.ok) return toast('清空失败', 'err');
+  toast('已清空'); loadHistory();
 }
 
 /* ---------- 任务 ---------- */
@@ -841,13 +1029,15 @@ function openTask(id){
   $('fSkipTemp').checked = t ? (t.skip_temp !== false) : true;
   $('fTempPat').value = t ? (t.temp_patterns || '') : '';
   $('fTempWrap').style.display = $('fSkipTemp').checked ? '' : 'none';
+  $('fHist').checked = !!(t && t.hist_files);
   $('fResume').checked = !!(t && t.resume);
   $('fCompress').value = t ? (t.compress || '') : '';
   $('fProgress').value = t ? (t.progress || '') : '';
   $('fDel').checked = !!(t&&t.delete);
   $('fOn').checked = t ? !!t.enabled : true;
-  onDirChange();
   if (t) $('fPeer').value = t.peer_id;
+  onDirChange();
+  updateTwinBtn();
   $('mask').classList.add('on');
 }
 function closeModal(){ $('mask').classList.remove('on'); }
@@ -984,10 +1174,23 @@ let taskFilter = 'all';
 function setTaskFilter(k){ taskFilter = k; refresh(); }
 
 /* ---------- 目录选择器 ---------- */
-let pkField = null, pkCurrent = '/data';
+let pkField = null, pkCurrent = '/data', pkPeer = '';
+
+// 这个字段落在哪台机器上：源目录在拉取时是对端，目标目录在推送/双向时是对端
+function fieldPeer(field){
+  const dir = $('fDir').value, pid = $('fPeer').value || '';
+  const onPeer = (field === 'fSrc' && dir === 'pull') || (field === 'fDst' && dir !== 'pull');
+  return onPeer ? pid : '';
+}
+function peerName(pid){
+  const p = (S.peers || []).find(x => x.id === pid);
+  return p ? p.name : pid;
+}
 
 function openPicker(field){
   pkField = field;
+  pkPeer = fieldPeer(field);
+  $('pkTitle').textContent = pkPeer ? ('选择目录 · 对端 ' + peerName(pkPeer)) : '选择目录 · 本机';
   $('picker').classList.add('on');
   loadBrowse($(field).value.trim());
 }
@@ -1006,9 +1209,12 @@ function pkPick(){
 }
 async function loadBrowse(path){
   $('pkList').innerHTML = '<div class="empty">读取中…</div>';
-  const r = await api('/api/browse' + (path ? '?path=' + encodeURIComponent(path) : ''));
+  const qs = [];
+  if (path) qs.push('path=' + encodeURIComponent(path));
+  if (pkPeer) qs.push('peer=' + encodeURIComponent(pkPeer));
+  const r = await api('/api/browse' + (qs.length ? '?' + qs.join('&') : ''));
   if (!r.ok){
-    if (path){ toast(r.error || '读取失败'); return loadBrowse(''); }
+    if (path){ toast(r.error || '读取失败', 'err'); return loadBrowse(''); }
     $('pkList').innerHTML = `<div class="empty">${esc(r.error || '读取失败')}</div>`;
     return;
   }
@@ -1030,16 +1236,53 @@ async function loadBrowse(path){
          onmouseover="this.style.background='#f6f9ff'" onmouseout="this.style.background=''">
       <span style="font-size:15px">📁</span>
       <span style="flex:1">${esc(d.name)}</span>
-      <span class="hint" style="margin:0">${d.items >= 0 ? d.items + ' 项' : '无权读取'}</span>
+      <span class="hint" style="margin:0">${d.items >= 0 ? d.items + ' 项' : (r.remote ? '对端目录' : '无权读取')}</span>
     </div>`).join('');
 }
 async function pkMkdir(){
   const name = $('pkNew').value.trim();
   if (!name) return toast('先填文件夹名');
-  const r = await api('/api/browse/mkdir', {path: pkCurrent, name});
+  const r = await api('/api/browse/mkdir', {path: pkCurrent, name, peer: pkPeer});
   if (!r.ok) return toast(r.error || '创建失败');
   $('pkNew').value = '';
   toast('已创建'); loadBrowse(pkCurrent);
+}
+
+async function mkTwinDir(){
+  const dir = $('fDir').value;
+  const src = $('fSrc').value.trim();
+  const peer = $('fPeer').value || '';
+  if (!src) return toast('先把源目录填上', 'err');
+  if (!peer) return toast('先选目标设备', 'err');
+  if (dir === 'pull'){
+    // 对端取回本机：按对端路径在本机建同名目录
+    const parts = src.split('/').filter(Boolean);
+    const name = parts.pop() || 'data';
+    const base = parts.length ? '/' + parts.join('/') : '/data';
+    const r = await api('/api/browse/mkdir', {path: base, name});
+    if (!r.ok) return toast(r.error || '建目录失败', 'err');
+    $('fDst').value = r.path || (base.replace(/\/$/, '') + '/' + name);
+    toast('已在本机建好 ' + $('fDst').value);
+  } else {
+    const parts = src.split('/').filter(Boolean);
+    const name = parts.pop() || 'data';
+    const base = parts.length ? '/' + parts.join('/') : '/data';
+    const r = await api('/api/browse/mkdir', {path: base, name, peer});
+    if (!r.ok) return toast(r.error || '建目录失败', 'err');
+    $('fDst').value = r.path || (base.replace(/\/$/, '') + '/' + name);
+    toast('已在对端建好 ' + $('fDst').value);
+  }
+  updateTwinBtn();
+}
+function updateTwinBtn(){
+  const btn = $('mkTwinBtn');
+  if (!btn) return;
+  const dir = $('fDir').value;
+  const src = $('fSrc').value.trim();
+  const dst = $('fDst').value.trim();
+  const show = !!src && !dst;
+  btn.style.display = show ? '' : 'none';
+  if (show) btn.textContent = (dir === 'pull') ? '在本机建同名目录' : '在对端建同名目录';
 }
 
 function onKeepChange(){
@@ -1160,7 +1403,8 @@ async function savePrefs(){
   const r = await api('/api/settings', {ui_browse: $('setBrowse').checked,
                                         ui_diag: $('setDiag').checked,
                                         progress_enabled: $('setProgress').checked});
-  toast(r.ok ? '已保存' : '保存失败');
+  if (!r.ok) return toast(r.error || '保存失败', 'err');
+  markSaved('svNotify');
   refresh();
 }
 async function saveNotifySilent(){
@@ -1186,8 +1430,9 @@ async function saveAuth(){
   const r = await api('/api/auth/save', {enabled: $('setAuth').checked,
                                          user: $('setAuthUser').value.trim() || 'admin',
                                          password: pw});
-  if (!r.ok) return toast(r.error || '保存失败');
+  if (!r.ok) return toast(r.error || '保存失败', 'err');
   $('setAuthPass').value = '';
+  markSaved('svAuth');
   toast($('setAuth').checked ? '已开启登录保护' : '已保存');
   refresh();
 }
@@ -1252,6 +1497,13 @@ function onDirChange(){
     both: '两边互相同步：只传更新的版本，绝不删除文件；被覆盖的旧版本自动留档到 .lan-sync-archive/<时间>，默认保留 7 天。'
   };
   $('dirHint').textContent = hints[d] || '';
+  const srcIsPeer = (d === 'pull');
+  $('fSrcLabel').textContent = srcIsPeer ? '源目录（对端机器上，「浏览」会连到对方）' : '源目录（本机，容器内路径）';
+  $('fDstLabel').textContent = srcIsPeer ? '目标目录（本机，容器内路径）' : '目标目录（对端机器上，「浏览」会连到对方）';
+  $('dstHint').textContent = srcIsPeer
+    ? '「浏览」列的是本机目录。想按对端路径原样取回，点右边的「在本机建同名目录」。'
+    : '「浏览」会连到对端那台机器上列目录，选的是对方的路径。对端没建这个目录时点「在对端建同名目录」。';
+  updateTwinBtn();
   if (d === 'both'){
     del.checked = false;
     del.disabled = true;
@@ -1275,6 +1527,7 @@ async function saveTask(){
     resume: $('fResume').checked,
     compress: $('fCompress').value,
     progress: $('fProgress').value,
+    hist_files: $('fHist').checked,
   };
   const r = await api('/api/tasks/save', {task});
   if (!r.ok) return toast(r.error || '保存失败');
@@ -1371,9 +1624,12 @@ async function delPeer(id){
 }
 
 /* ---------- 设置 ---------- */
-async function saveSettings(){
-  const r = await api('/api/settings', {node_name: $('setName').value, allow_receive: $('setRecv').checked});
-  toast(r.ok ? '已保存' : '保存失败'); refresh();
+async function saveSettings(silent){
+  const r = await api('/api/settings', {node_name: $('setName').value.trim(), allow_receive: $('setRecv').checked});
+  if (!r.ok) return toast(r.error || '保存失败', 'err');
+  markSaved('svBasic');
+  if (!silent) toast('已保存');
+  refresh();
 }
 async function regenCode(){
   if (!confirm('重新生成配对码？旧的配对码立即失效。')) return;
@@ -1419,6 +1675,7 @@ $('mask').onclick = e => { if (e.target === $('mask')) closeModal(); };
 $('picker').onclick = e => { if (e.target === $('picker')) pkClose(); };
 $('diagMask').onclick = e => { if (e.target === $('diagMask')) $('diagMask').classList.remove('on'); };
 $('chanMask').onclick = e => { if (e.target === $('chanMask')) $('chanMask').classList.remove('on'); };
+$('histMask').onclick = e => { if (e.target === $('histMask')) $('histMask').classList.remove('on'); };
 
 refresh();
 let refreshTimer = null;

@@ -22,7 +22,7 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-APP_VERSION = "2.21.1"
+APP_VERSION = "2.22.0"
 CONFIG_DIR = Path(os.environ.get("CONFIG_DIR", "/config"))
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
 SSH_DIR = Path(os.environ.get("SSH_DIR", "/ssh"))
@@ -37,6 +37,8 @@ KEY_FILE = KEYS_DIR / "id_ed25519"
 AUTH_KEYS = SSH_DIR / "authorized_keys"
 KNOWN_HOSTS = Path(os.environ.get("KNOWN_HOSTS", "/root/.ssh/known_hosts"))
 LOG_DIR = CONFIG_DIR / "logs"
+HISTORY_DIR = CONFIG_DIR / "history"
+HISTORY_KEEP = 200
 
 cfg_lock = threading.RLock()
 cfg = {}
@@ -233,6 +235,51 @@ def log_line(task_id, text):
         pass
 
 
+# ---------------------------------------------------------------- 任务历史
+def history_path(tid):
+    return HISTORY_DIR / f"{re.sub(r'[^A-Za-z0-9_.-]', '_', str(tid))}.jsonl"
+
+
+def history_append(tid, entry):
+    """一轮一条，超过 HISTORY_KEEP 条就把最旧的丢掉。"""
+    try:
+        HISTORY_DIR.mkdir(parents=True, exist_ok=True)
+        p = history_path(tid)
+        lines = []
+        if p.exists():
+            lines = p.read_text("utf-8", "ignore").strip().splitlines()
+        lines.append(json.dumps(entry, ensure_ascii=False))
+        p.write_text("\n".join(lines[-HISTORY_KEEP:]) + "\n", "utf-8")
+    except Exception:
+        pass
+
+
+def history_read(tid, limit=60):
+    p = history_path(tid)
+    if not p.exists():
+        return []
+    out = []
+    try:
+        for line in p.read_text("utf-8", "ignore").strip().splitlines()[-max(1, min(200, limit)):]:
+            try:
+                out.append(json.loads(line))
+            except Exception:
+                pass
+    except Exception:
+        return []
+    return list(reversed(out))
+
+
+def history_clear(tid):
+    try:
+        p = history_path(tid)
+        if p.exists():
+            p.unlink()
+        return True
+    except Exception:
+        return False
+
+
 # ---------------------------------------------------------------- 目录浏览
 _MOUNT_SKIP_PREFIX = ("/proc", "/sys", "/dev", "/run", "/etc", "/usr", "/lib",
                       "/bin", "/sbin", "/var/run", "/var/lib")
@@ -287,6 +334,55 @@ def _browse_roots():
         out = [o for o in out if r not in o.parents]
         out.append(r)
     return out[:8] or [Path("/data")]
+
+
+def peer_by_id(pid):
+    for p in cfg.get("peers", []):
+        if p.get("id") == pid:
+            return p
+    raise RuntimeError("对端不存在，先去「设备配对」加一台")
+
+
+def remote_shell(peer, cmd, timeout=15):
+    args = ssh_prefix(peer) + [f"{SYNC_USER}@{peer['host']}", cmd]
+    pr = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+    return pr.returncode, pr.stdout or "", pr.stderr or ""
+
+
+def browse_remote(peer, raw):
+    """在对端容器里列目录：走同步用的那条 SSH 密钥，不依赖对端控制台。"""
+    path = (raw or "/").strip() or "/"
+    if not path.startswith("/"):
+        path = "/" + path
+    path = re.sub(r"/{2,}", "/", path)
+    if len(path) > 1:
+        path = path.rstrip("/") or "/"
+    q = shlex.quote(path)
+    code, out, err = remote_shell(peer, f"ls -1Ap -- {q} 2>&1; echo __W__; test -w {q} && echo y || echo n")
+    if "__W__" not in out:
+        raise RuntimeError((err or out).strip().splitlines()[-1][:160] if (err or out).strip() else "连不上对端")
+    listing, _, tail = out.partition("__W__")
+    if code != 0 and not listing.strip():
+        msg = (listing or err).strip().splitlines()[-1:] or ["读取目录失败"]
+        raise RuntimeError(str(msg[0])[:160])
+    dirs = []
+    for line in listing.splitlines():
+        if not line.endswith("/") or line.startswith("."):
+            continue
+        name = line[:-1]
+        if not name:
+            continue
+        dirs.append({"name": name, "path": (path.rstrip("/") + "/" + name), "items": -1, "mtime": 0})
+    return {"ok": True, "path": path, "root": "/", "roots": ["/"],
+            "parent": "" if path == "/" else os.path.dirname(path),
+            "writable": "y" in tail, "dirs": dirs, "remote": True, "peer": peer.get("name")}
+
+
+def mkdir_remote(peer, path):
+    code, out, err = remote_shell(peer, f"mkdir -p -- {shlex.quote(path)} && echo OK")
+    if "OK" not in out:
+        raise RuntimeError(((err or out).strip() or "建目录失败")[:160])
+    return True
 
 
 def browse_path(raw):
@@ -554,6 +650,9 @@ DIRECTIONS = ("push", "pull", "both")
 def _opts(task):
     o = ["rsync", "-a", "--numeric-ids", "--human-readable", "--stats", "--modify-window=2",
          "--exclude=.rsync-partial", f"--exclude={ARCHIVE_NAME}"]
+    # 历史明细：让 rsync 报出每个变更项（>f 传输 / *deleting 删除），只影响输出不影响行为
+    if task.get("hist_files"):
+        o += ["--itemize-changes", "--out-format=%i|%n"]
     # 断点续传：--partial 只在"整次运行被打断"时保留半截文件，且留在目标目录里跟正常文件混着；
     # --partial-dir 把半截文件放进独立的 .rsync-partial 目录，下一轮能精确接着上次的字节继续传。
     # 局域网里差别不大，跨公网/易断链路才有意义，所以默认关。
@@ -1182,6 +1281,8 @@ def run_task(task_id, manual=False):
         total_files, total_size, last_code, ok, err = 0, "0", 0, True, ""
         deleted_total = 0
         stats_seen = False
+        hist_items = []
+        hist_total = 0
         for step_no, (label, args) in enumerate(cmds, 1):
             log_line(task_id, f"开始：{label}")
             status.update({"state": "running", "step": label, "step_no": step_no,
@@ -1235,6 +1336,26 @@ def run_task(task_id, manual=False):
                                "pct": status.get("pct", 0), "phase": "", "speed": "", "eta": ""})
                 return {"ok": False, "cancelled": True}
             f1, s1 = parse_stats(out)
+            if task.get("hist_files"):
+                for line in out.splitlines():
+                    if "|" not in line:
+                        continue
+                    flag, _, name = line.partition("|")
+                    flag = flag.strip()
+                    name = name.strip()
+                    if not name or ("/" in flag):
+                        continue
+                    if flag.startswith("*deleting"):
+                        op = "删除"
+                    elif flag.startswith(">f"):
+                        op = "新增" if flag.endswith("+++++++++") else "更新"
+                    elif flag.startswith("cd") or flag.startswith(".d"):
+                        op = "目录"
+                    else:
+                        continue
+                    if len(hist_items) < 800:
+                        hist_items.append({"op": op, "path": name})
+                    hist_total += 1
             if re.search(r"Number of regular files transferred:", out):
                 stats_seen = True
             total_files += f1
@@ -1341,6 +1462,19 @@ def run_task(task_id, manual=False):
             retry_state.pop(task_id, None)
         else:
             schedule_retry(task, task_id)
+        try:
+            t0 = float(status.get("started") or time.time())
+            history_append(task_id, {
+                "t0": t0, "t1": time.time(), "dur": int(time.time() - t0),
+                "ok": bool(ok), "code": last_code,
+                "files": total_files, "size": str(total_size), "deleted": deleted_total,
+                "empty": bool(empty_round), "portable_wait": bool(portable_wait),
+                "error": (err or "")[:300],
+                "items": hist_items if task.get("hist_files") else [],
+                "items_total": hist_total,
+            })
+        except Exception:
+            pass
         return {"ok": ok, "files": total_files, "size": total_size, "code": last_code}
     except subprocess.TimeoutExpired:
         log_line(task_id, "超时，已中断")
@@ -1989,10 +2123,53 @@ class Handler(BaseHTTPRequestHandler):
             qs = self.path.split("?", 1)[1] if "?" in self.path else ""
             m = re.search(r"path=([^&]*)", qs)
             raw = urllib.parse.unquote(m.group(1)) if m else ""
+            pm = re.search(r"peer=([^&]+)", qs)
+            pid = urllib.parse.unquote(pm.group(1)) if pm else ""
             try:
+                if pid:
+                    return self.send_json(browse_remote(peer_by_id(pid), raw))
                 return self.send_json(browse_list(raw))
             except Exception as e:
                 return self.send_json({"ok": False, "error": str(e)})
+
+        if p == "/api/history":
+            qs = self.path.split("?", 1)[1] if "?" in self.path else ""
+            tid = re.search(r"task=([^&]+)", qs)
+            tid = urllib.parse.unquote(tid.group(1)) if tid else ""
+            lm = re.search(r"limit=(\d+)", qs)
+            lim = int(lm.group(1)) if lm else 60
+            task = next((t for t in cfg.get("tasks", []) if t.get("id") == tid), None)
+            return self.send_json({"ok": True, "task": tid, "name": (task or {}).get("name", ""),
+                                   "hist_files": bool((task or {}).get("hist_files")),
+                                   "entries": history_read(tid, lim)})
+
+        if p == "/api/history/export":
+            qs = self.path.split("?", 1)[1] if "?" in self.path else ""
+            tid = re.search(r"task=([^&]+)", qs)
+            tid = urllib.parse.unquote(tid.group(1)) if tid else ""
+            task = next((t for t in cfg.get("tasks", []) if t.get("id") == tid), None)
+            lines = [f"# lan-sync 任务历史 · {cfg.get('node_name')} · {time.strftime('%Y-%m-%d %H:%M')}",
+                     f"# 任务：{(task or {}).get('name', tid) or tid}"]
+            for e in history_read(tid, 200):
+                lines.append("")
+                lines.append(f"{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(e.get('t0') or 0))} "
+                             f"{'成功' if e.get('ok') else '失败'} · {e.get('files', 0)} 个文件 / {e.get('size', '0')}"
+                             f" · 用时 {e.get('dur', 0)}s" + (f" · 退出码 {e.get('code')}" if e.get('code') else ""))
+                if e.get("error"):
+                    lines.append(f"  错误：{e['error']}")
+                for it in (e.get("items") or []):
+                    lines.append(f"  {it.get('op', '')}  {it.get('path', '')}")
+                if e.get("items_total", 0) > len(e.get("items") or []):
+                    lines.append(f"  …另有 {e['items_total'] - len(e.get('items') or [])} 个未列出")
+            body = ("\n".join(lines) + "\n").encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Disposition",
+                             f'attachment; filename="lan-sync-history-{re.sub(r"[^A-Za-z0-9_.-]", "_", tid)}.txt"')
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
 
         if p == "/api/diagnose":
             qs = self.path.split("?", 1)[1] if "?" in self.path else ""
@@ -2397,9 +2574,16 @@ class Handler(BaseHTTPRequestHandler):
 
         if p == "/api/browse/mkdir":
             try:
+                if d.get("peer"):
+                    p_ = Path(d.get("path", "") or "/") / str(d.get("name", "")).strip()
+                    mkdir_remote(peer_by_id(d["peer"]), str(p_))
+                    return self.send_json({"ok": True, "path": str(p_)})
                 return self.send_json(browse_mkdir(d.get("path", ""), d.get("name", "")))
             except Exception as e:
                 return self.send_json({"ok": False, "error": str(e)})
+
+        if p == "/api/history/clear":
+            return self.send_json({"ok": history_clear(d.get("task", ""))})
 
         if p == "/api/notify/channel/save":
             ch = d.get("channel") or {}
