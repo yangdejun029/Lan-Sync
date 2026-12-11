@@ -7,3 +7,5 @@ ssh/
 .DS_Store
 Thumbs.db
 *.log
+# 本地完整版说明（含内部记录），不发布
+README.dev.md
