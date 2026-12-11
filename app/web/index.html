@@ -229,6 +229,23 @@
   .ask h3{margin:0 0 10px;font-size:16px}
   .ask .txt{font-size:13px;color:var(--muted);line-height:1.65}
   .ask .acts{display:flex;justify-content:flex-end;gap:8px;margin-top:18px}
+  /* ===== 目录浏览器 ===== */
+  #picker .modal{width:min(660px,100%)}
+  .crumb{display:flex;flex-wrap:wrap;align-items:center;gap:2px;font-size:12.5px;margin:0 0 10px;
+    background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:7px 10px}
+  .crumb button{border:0;background:transparent;color:var(--blue);font-size:12.5px;font-weight:600;
+    cursor:pointer;padding:2px 4px;border-radius:5px;font-family:ui-monospace,Menlo,monospace}
+  .crumb button:hover{background:var(--blue-soft)}
+  .crumb .sep{color:#b4c0d0;font-size:11px}
+  .crumb .cur{color:var(--text);font-weight:700;padding:2px 4px;font-family:ui-monospace,Menlo,monospace}
+  .pkrow{display:flex;gap:10px;align-items:center;padding:10px 13px;border-bottom:1px solid var(--line);cursor:pointer}
+  .pkrow:last-child{border-bottom:0}
+  .pkrow:hover{background:var(--blue-soft)}
+  .pkrow .nm{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .pkrow .mt{font-size:11.5px;color:var(--muted);flex:0 0 auto}
+  .pkrow .go{color:#b4c0d0;flex:0 0 auto}
+  .pkstat{font-size:12px;color:var(--muted);margin-top:8px;display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+  .pkstat b{color:var(--text);font-weight:650}
   /* 手机 */
   @media(max-width:900px){ .dash{grid-template-columns:1fr} }
   @media(max-width:640px){
@@ -671,17 +688,27 @@
 
 <div class="mask" id="picker">
   <div class="modal">
-    <h3 id="pkTitle">选择目录</h3>
-    <div class="row" style="margin-bottom:10px;gap:8px">
+    <h3 id="pkTitle" style="margin-bottom:10px">选择目录</h3>
+    <div class="crumb" id="pkCrumb"></div>
+    <div class="row" style="margin-bottom:8px;gap:8px">
       <button class="btn" onclick="pkUp()" id="pkUpBtn">↑ 上一级</button>
-      <div class="mono" id="pkPath" style="flex:1">/data</div>
+      <input id="pkPathInput" placeholder="可直接输入路径，回车跳转，例如 /data/movie"
+             style="flex:1;font-family:ui-monospace,Menlo,monospace" onkeydown="pkJump(event)">
       <button class="btn" onclick="pkReload()">刷新</button>
     </div>
-    <div id="pkRoots" class="row" style="gap:6px;margin:-2px 0 10px;flex-wrap:wrap"></div>
-    <div id="pkList" style="max-height:300px;overflow:auto;border:1px solid var(--line);border-radius:10px"></div>
+    <div class="row" style="margin-bottom:8px;gap:6px;flex-wrap:wrap;align-items:center">
+      <div id="pkRoots" class="row" style="gap:6px;flex-wrap:wrap"></div>
+      <input id="pkFind" placeholder="过滤当前目录里的名字" style="flex:1;min-width:140px" oninput="pkRender()">
+      <label class="switch" style="gap:5px;flex:0 0 auto">
+        <input type="checkbox" id="pkHidden" onchange="pkToggleHidden()" style="width:auto">
+        <span style="font-size:12.5px;color:var(--muted)">显示 . 开头</span></label>
+    </div>
+    <div id="pkList" style="max-height:330px;overflow:auto;border:1px solid var(--line);border-radius:10px"></div>
+    <div class="pkstat" id="pkStat">—</div>
     <div class="row" style="margin-top:12px;gap:8px">
-      <input id="pkNew" placeholder="新建子文件夹名（可选）" style="flex:1">
-      <button class="btn" onclick="pkMkdir()">新建</button>
+      <input id="pkNew" placeholder="新建子文件夹（可写 a/b 建多级）" style="flex:1">
+      <button class="btn" onclick="pkMkdir()">新建并进入</button>
+      <button class="btn" onclick="pkCopy()">复制路径</button>
     </div>
     <div class="row" style="justify-content:flex-end;margin-top:16px">
       <button class="btn" onclick="pkClose()">取消</button>
@@ -1356,7 +1383,7 @@ function setTaskFilter(k){ taskFilter = k; refresh(); }
 function clearTaskFilter(){ taskFilter = 'all'; taskQuery = ''; $('taskSearch').value = ''; refresh(); }
 
 /* ---------- 目录选择器 ---------- */
-let pkField = null, pkCurrent = '/data', pkPeer = '';
+let pkField = null, pkCurrent = '/', pkPeer = '', pkRows = [], pkHiddenN = 0, pkState = {};
 
 // 这个字段落在哪台机器上：源目录在拉取时是对端，目标目录在推送/双向时是对端
 function fieldPeer(field){
@@ -1374,7 +1401,8 @@ function openPicker(field){
   pkPeer = fieldPeer(field);
   $('pkTitle').textContent = pkPeer ? ('选择目录 · 对端 ' + peerName(pkPeer)) : '选择目录 · 本机';
   $('picker').classList.add('on');
-  loadBrowse($(field).value.trim());
+  const remembered = localStorage.getItem('ls-pk-' + field + '-' + (pkPeer || 'local'));
+  loadBrowse(($(field).value.trim() || remembered || ''));
 }
 function pkClose(){ $('picker').classList.remove('on'); }
 function pkReload(){ loadBrowse(pkCurrent); }
@@ -1384,50 +1412,118 @@ function pkUp(){
   parts.pop();
   loadBrowse('/' + parts.join('/'));
 }
+function pkJump(e){
+  if (e && e.key === 'Enter') loadBrowse($('pkPathInput').value.trim() || '/');
+}
+function pkToggleHidden(){ loadBrowse(pkCurrent); }
+function pkCopy(){ copyText(pkCurrent); }
+function pkEnter(p){ loadBrowse(p); }
+function pkUseLocal(){
+  pkPeer = '';
+  $('pkTitle').textContent = '选择目录 · 本机';
+  loadBrowse('');
+}
 function pkPick(){
   if (pkField) $(pkField).value = pkCurrent;
+  localStorage.setItem('ls-pk-' + pkField + '-' + (pkPeer || 'local'), pkCurrent);
   pkClose();
+  updateTwinBtn();
   toast('已选择 ' + pkCurrent);
+}
+
+function pkCrumbs(){
+  const box = $('pkCrumb');
+  if (!box) return;
+  const parts = pkCurrent.split('/').filter(Boolean);
+  let html = `<button onclick="pkEnter('/')">${pkPeer ? '对端根目录' : '根目录'} /</button>`;
+  let acc = '';
+  parts.forEach((seg, i) => {
+    acc += '/' + seg;
+    const isLast = (i === parts.length - 1);
+    html += '<span class="sep">›</span>' + (isLast
+      ? `<span class="cur">${esc(seg)}</span>`
+      : `<button data-p="${esc(acc)}" onclick="pkEnter(this.dataset.p)">${esc(seg)}</button>`);
+  });
+  box.innerHTML = html;
+}
+
+function pkRender(){
+  const box = $('pkList');
+  if (!box) return;
+  const q = ($('pkFind').value || '').trim().toLowerCase();
+  const rows = q ? pkRows.filter(d => d.name.toLowerCase().includes(q)) : pkRows;
+  if (!rows.length){
+    box.innerHTML = `<div class="empty">${pkRows.length
+      ? '没有匹配的文件夹，清掉上面的过滤看看'
+      : '这里没有子文件夹，可以直接用当前目录，或在下面新建一个'}</div>`;
+  } else {
+    box.innerHTML = rows.map(d => `
+      <div class="pkrow" data-p="${esc(d.path)}" onclick="pkEnter(this.dataset.p)">
+        <span style="font-size:15px">📁</span>
+        <span class="nm">${esc(d.name)}</span>
+        <span class="mt">${d.items >= 0 ? d.items + ' 项' : ''}</span>
+        ${d.mtime ? `<span class="mt">${fmtTime(d.mtime)}</span>` : ''}
+        <span class="go">›</span>
+      </div>`).join('');
+  }
+  const st = $('pkStat');
+  if (st){
+    const parts = [];
+    parts.push('本层目录 <b>' + pkRows.length + '</b> 个');
+    parts.push('可写 ' + (pkState.writable ? '<b style="color:var(--green)">是</b>' : '<b style="color:var(--red)">否</b>'));
+    if (pkState.stat && pkState.stat.files !== undefined) parts.push('文件 <b>' + pkState.stat.files + '</b> 个');
+    if (pkState.stat && pkState.stat.mtime) parts.push('修改于 <b>' + fmtTime(pkState.stat.mtime) + '</b>');
+    if (pkHiddenN) parts.push('另有 <b>' + pkHiddenN + '</b> 个隐藏目录' + ($('pkHidden').checked ? '' : '（勾上面的开关可见）'));
+    st.innerHTML = parts.join(' · ');
+  }
 }
 async function loadBrowse(path){
   $('pkList').innerHTML = '<div class="empty">读取中…</div>';
+  $('pkStat').textContent = '—';
   const qs = [];
   if (path) qs.push('path=' + encodeURIComponent(path));
   if (pkPeer) qs.push('peer=' + encodeURIComponent(pkPeer));
+  if ($('pkHidden').checked) qs.push('hidden=1');
   const r = await api('/api/browse' + (qs.length ? '?' + qs.join('&') : ''));
   if (!r.ok){
-    if (path){ toast(r.error || '读取失败', 'err'); return loadBrowse(''); }
-    $('pkList').innerHTML = `<div class="empty">${esc(r.error || '读取失败')}</div>`;
+    $('pkList').innerHTML = `<div class="empty">${esc(r.error || '读取失败')}
+      <div class="cta row" style="justify-content:center;gap:8px">
+        <button class="btn" onclick="pkReload()">重试</button>
+        ${pkPeer ? '<button class="btn" onclick="pkUseLocal()">改看本机</button>' : ''}
+      </div></div>`;
     return;
   }
   pkCurrent = r.path;
-  $('pkPath').textContent = r.path;
+  pkRows = r.dirs || [];
+  pkHiddenN = r.hidden || 0;
+  pkState = {writable: r.writable !== false, stat: r.stat || {}};
+  localStorage.setItem('ls-pk-' + pkField + '-' + (pkPeer || 'local'), pkCurrent);
+  $('pkPathInput').value = pkCurrent;
+  $('pkUpBtn').disabled = !r.parent;
   const roots = r.roots || [];
   $('pkRoots').innerHTML = roots.length > 1 ? roots.map(x => {
     const active = (r.root === x) ? ' primary' : '';
-    return `<button class="btn${active}" style="padding:4px 10px;font-size:12px" onclick="loadBrowse(decodeURIComponent('${encodeURIComponent(x)}'))">${esc(x)}</button>`;
+    return `<button class="btn${active}" style="padding:4px 10px;font-size:12px"
+      data-r="${esc(x)}" onclick="pkEnter(this.dataset.r)">${esc(x)}</button>`;
   }).join('') : '';
-  $('pkUpBtn').disabled = !r.parent;
-  if (!r.dirs.length){
-    $('pkList').innerHTML = '<div class="empty">这里还没有子文件夹，可以直接用当前目录，或在下面新建</div>';
-    return;
-  }
-  $('pkList').innerHTML = r.dirs.map(d => `
-    <div class="pkrow" onclick="loadBrowse('${esc(d.path)}')"
-         style="padding:11px 14px;border-bottom:1px solid var(--line);cursor:pointer;display:flex;gap:10px;align-items:center"
-         onmouseover="this.style.background='#f6f9ff'" onmouseout="this.style.background=''">
-      <span style="font-size:15px">📁</span>
-      <span style="flex:1">${esc(d.name)}</span>
-      <span class="hint" style="margin:0">${d.items >= 0 ? d.items + ' 项' : (r.remote ? '对端目录' : '无权读取')}</span>
-    </div>`).join('');
+  pkCrumbs();
+  pkRender();
 }
+
 async function pkMkdir(){
-  const name = $('pkNew').value.trim();
-  if (!name) return toast('先填文件夹名');
-  const r = await api('/api/browse/mkdir', {path: pkCurrent, name, peer: pkPeer});
-  if (!r.ok) return toast(r.error || '创建失败');
+  const raw = ($('pkNew').value || '').trim().replace(/^\/+|\/+$/g, '');
+  if (!raw) return toast('先填文件夹名');
+  const segs = raw.split('/');
+  if (segs.some(x => !x || x === '.' || x === '..')) return toast('名字不合法', 'err');
+  let base = pkCurrent;
+  for (const seg of segs){
+    const r = await api('/api/browse/mkdir', {path: base, name: seg, peer: pkPeer});
+    if (!r.ok) return toast(r.error || '创建失败', 'err');
+    base = r.path || (base.replace(/\/$/, '') + '/' + seg);
+  }
   $('pkNew').value = '';
-  toast('已创建'); loadBrowse(pkCurrent);
+  toast('已创建 ' + base);
+  loadBrowse(base);
 }
 
 async function mkTwinDir(){
@@ -1962,6 +2058,9 @@ $('histMask').onclick = e => { if (e.target === $('histMask')) $('histMask').cla
 $('askMask').onclick = e => { if (e.target === $('askMask')) askClose(false); };
 $('askWord').addEventListener('input', ()=>{ $('askOk').disabled = $('askWord').value.trim() !== askWord; });
 $('askWord').addEventListener('keydown', e => { if (e.key === 'Enter' && !$('askOk').disabled) askClose(true); });
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && $('picker').classList.contains('on')) pkClose();
+});
 window.addEventListener('scroll', ()=>{ const b = $('toTop'); if (b) b.classList.toggle('on', window.scrollY > 400); }, {passive:true});
 
 refresh();

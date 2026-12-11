@@ -22,7 +22,7 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-APP_VERSION = "2.23.0"
+APP_VERSION = "2.24.0"
 CONFIG_DIR = Path(os.environ.get("CONFIG_DIR", "/config"))
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
 SSH_DIR = Path(os.environ.get("SSH_DIR", "/ssh"))
@@ -349,7 +349,7 @@ def remote_shell(peer, cmd, timeout=15):
     return pr.returncode, pr.stdout or "", pr.stderr or ""
 
 
-def browse_remote(peer, raw):
+def browse_remote(peer, raw, show_hidden=False):
     """在对端容器里列目录：走同步用的那条 SSH 密钥，不依赖对端控制台。"""
     path = (raw or "/").strip() or "/"
     if not path.startswith("/"):
@@ -358,24 +358,38 @@ def browse_remote(peer, raw):
     if len(path) > 1:
         path = path.rstrip("/") or "/"
     q = shlex.quote(path)
-    code, out, err = remote_shell(peer, f"ls -1Ap -- {q} 2>&1; echo __W__; test -w {q} && echo y || echo n")
+    cmd = (f"ls -1Ap -- {q} 2>&1; echo __W__; test -w {q} && echo y || echo n; "
+           f"echo __M__; stat -c %Y -- {q} 2>/dev/null || echo 0")
+    code, out, err = remote_shell(peer, cmd)
     if "__W__" not in out:
         raise RuntimeError((err or out).strip().splitlines()[-1][:160] if (err or out).strip() else "连不上对端")
-    listing, _, tail = out.partition("__W__")
+    listing, _, rest = out.partition("__W__")
+    tail, _, mtime_s = rest.partition("__M__")
     if code != 0 and not listing.strip():
         msg = (listing or err).strip().splitlines()[-1:] or ["读取目录失败"]
         raise RuntimeError(str(msg[0])[:160])
-    dirs = []
+    try:
+        mtime = float((mtime_s or "0").strip().splitlines()[0])
+    except Exception:
+        mtime = 0
+    dirs, n_files = [], 0
     for line in listing.splitlines():
-        if not line.endswith("/") or line.startswith("."):
+        if not line:
             continue
-        name = line[:-1]
-        if not name:
-            continue
-        dirs.append({"name": name, "path": (path.rstrip("/") + "/" + name), "items": -1, "mtime": 0})
+        if line.endswith("/"):
+            name = line[:-1]
+            if not name or (name.startswith(".") and not show_hidden):
+                continue
+            dirs.append({"name": name, "path": (path.rstrip("/") + "/" + name), "items": -1, "mtime": 0})
+        elif not line.startswith("."):
+            n_files += 1
+    hidden_n = sum(1 for l in listing.splitlines() if l.startswith(".") and l.endswith("/"))
     return {"ok": True, "path": path, "root": "/", "roots": ["/"],
             "parent": "" if path == "/" else os.path.dirname(path),
-            "writable": "y" in tail, "dirs": dirs, "remote": True, "peer": peer.get("name")}
+            "writable": "y" == (tail.strip().splitlines() or ["n"])[0],
+            "dirs": dirs, "remote": True, "peer": peer.get("name"),
+            "stat": {"dirs": len(dirs), "files": n_files, "mtime": mtime},
+            "hidden": hidden_n, "show_hidden": show_hidden}
 
 
 def mkdir_remote(peer, path):
@@ -395,22 +409,35 @@ def browse_path(raw):
     return target
 
 
-def browse_list(raw):
+def browse_list(raw, show_hidden=False):
     d = browse_path(raw)
     root = next(r for r in _browse_roots() if d == r or r in d.parents)
-    dirs = []
+    dirs, n_files, hidden_n = [], 0, 0
     try:
         for child in sorted(d.iterdir(), key=lambda x: x.name.lower()):
-            if not child.is_dir() or child.name.startswith("."):
+            if child.name.startswith("."):
+                if child.is_dir():
+                    hidden_n += 1
+                if not show_hidden:
+                    continue
+            if not child.is_dir():
+                n_files += 1
                 continue
             try:
                 n = sum(1 for _ in child.iterdir())
             except Exception:
                 n = -1
-            dirs.append({"name": child.name, "path": str(child), "items": n,
-                         "mtime": child.stat().st_mtime})
+            try:
+                mt = child.stat().st_mtime
+            except Exception:
+                mt = 0
+            dirs.append({"name": child.name, "path": str(child), "items": n, "mtime": mt})
     except PermissionError:
         raise PermissionError("没有权限读取这个目录")
+    try:
+        own_mtime = d.stat().st_mtime
+    except Exception:
+        own_mtime = 0
     return {
         "ok": True,
         "path": str(d),
@@ -419,6 +446,9 @@ def browse_list(raw):
         "parent": str(d.parent) if d != root else "",
         "writable": os.access(d, os.W_OK),
         "dirs": dirs,
+        "stat": {"dirs": len(dirs), "files": n_files, "mtime": own_mtime},
+        "hidden": hidden_n,
+        "show_hidden": show_hidden,
     }
 
 
@@ -2125,10 +2155,11 @@ class Handler(BaseHTTPRequestHandler):
             raw = urllib.parse.unquote(m.group(1)) if m else ""
             pm = re.search(r"peer=([^&]+)", qs)
             pid = urllib.parse.unquote(pm.group(1)) if pm else ""
+            hidden = bool(re.search(r"hidden=1", qs))
             try:
                 if pid:
-                    return self.send_json(browse_remote(peer_by_id(pid), raw))
-                return self.send_json(browse_list(raw))
+                    return self.send_json(browse_remote(peer_by_id(pid), raw, hidden))
+                return self.send_json(browse_list(raw, hidden))
             except Exception as e:
                 return self.send_json({"ok": False, "error": str(e)})
 
