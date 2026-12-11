@@ -22,7 +22,7 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-APP_VERSION = "2.21.0"
+APP_VERSION = "2.21.1"
 CONFIG_DIR = Path(os.environ.get("CONFIG_DIR", "/config"))
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
 SSH_DIR = Path(os.environ.get("SSH_DIR", "/ssh"))
@@ -1147,15 +1147,30 @@ def run_task(task_id, manual=False):
     status = task_status.setdefault(task_id, {})
     status.update({"state": "running", "started": time.time()})
     _n = cfg.get("notify") or {}
-    if _n.get("on_start"):
+    _start_state = {"sent": False}
+
+    def notify_start():
+        """开始通知改成"真的开始传文件"时才发：0 个文件的一轮不再白响一次。"""
+        if _start_state["sent"]:
+            return
+        _start_state["sent"] = True
+        if not _n.get("on_start"):
+            return
         if not _n.get("enabled"):
             log_line(task_id, "开始通知没发：设置里的「开启通知」总开关还没打开")
-        elif not notify_channels():
+            return
+        if not notify_channels():
             log_line(task_id, "开始通知没发：还没有配置任何通知渠道")
-        else:
-            send_notify(f"🔄 开始同步\n设备：{cfg['node_name']}\n任务：{task.get('name')}\n"
-                        f"路径：{task['src']} ↔ {peer['name']}:{task.get('dst') or task['src']}\n"
-                        f"时间：{time.strftime('%Y-%m-%d %H:%M')}")
+            return
+        send_notify(f"🔄 开始同步\n设备：{cfg['node_name']}\n任务：{task.get('name')}\n"
+                    f"路径：{task['src']} ↔ {peer['name']}:{task.get('dst') or task['src']}\n"
+                    f"时间：{time.strftime('%Y-%m-%d %H:%M')}")
+
+    # 关了进度条就没有回调可以挂钩，只能在开跑时先发（这类任务无法区分空轮）
+    _pv = task.get("progress") or ""
+    _use_progress = (_pv == "on") or (_pv != "off" and cfg.get("progress_enabled", True))
+    if not _use_progress:
+        notify_start()
     try:
         direction = task.get("direction", "push")
         if not Path(task["src"]).is_dir():
@@ -1166,6 +1181,7 @@ def run_task(task_id, manual=False):
 
         total_files, total_size, last_code, ok, err = 0, "0", 0, True, ""
         deleted_total = 0
+        stats_seen = False
         for step_no, (label, args) in enumerate(cmds, 1):
             log_line(task_id, f"开始：{label}")
             status.update({"state": "running", "step": label, "step_no": step_no,
@@ -1187,6 +1203,10 @@ def run_task(task_id, manual=False):
                     return
                 # 速度兜底：rsync 在慢链路上头几秒常报 0.00kB/s，用字节增量自己算
                 b = info.pop("bytes", None)
+                # 只看真的搬了字节/有百分比：空轮的进度行是 0 字节 0%，
+                # 但 to-chk 也会给出"已检查 3 个"，不能拿它当"动起来了"
+                if (b or 0) > 0 or (info.get("pct") or 0) > 0:
+                    notify_start()
                 if b is not None:
                     prev, prev_at = _speed_track.get(_sid, (None, now))
                     if prev is not None and b > prev and now - prev_at > 0.4:
@@ -1215,6 +1235,8 @@ def run_task(task_id, manual=False):
                                "pct": status.get("pct", 0), "phase": "", "speed": "", "eta": ""})
                 return {"ok": False, "cancelled": True}
             f1, s1 = parse_stats(out)
+            if re.search(r"Number of regular files transferred:", out):
+                stats_seen = True
             total_files += f1
             try:
                 _m = re.search(r"Number of deleted files:\s*([\d,]+)", out)
@@ -1282,7 +1304,10 @@ def run_task(task_id, manual=False):
         # 通知：失败按「连续失败几次才通知」；成功按设置（all = 成功也发）
         n = cfg.get("notify") or {}
         # 空轮判定：文件数 0 且字节数确实为 0；只有删除动作的轮次不算"没变化"
-        empty_round = (total_files == 0 and _size_bytes(total_size) == 0 and deleted_total == 0)
+        # 只有确实拿到了 rsync 的统计、且文件数/字节数都是 0、也没删东西，才算空轮；
+        # 拿不到统计就不敢当空轮，宁可多发一条也别把该报的吞掉。
+        empty_round = (stats_seen and total_files == 0 and _size_bytes(total_size) <= 0
+                       and deleted_total == 0)
         try:
             threshold = max(1, min(50, int(n.get("fail_threshold") or 3)))
         except Exception:
@@ -1301,7 +1326,8 @@ def run_task(task_id, manual=False):
         if not ok and not fail_notify:
             log_line(task_id, f"连续失败第 {streak} 次，按设置攒到 {threshold} 次再通知")
         if empty_round and n.get("skip_empty", True) and ok:
-            log_line(task_id, "本轮没有文件变化，按设置不发通知")
+            log_line(task_id, "本轮没有文件变化，按设置不发通知"
+                             + ("（开始通知也没发）" if n.get("on_start") else ""))
         elif n.get("enabled") and ((ok and n.get("on") == "all") or (not ok and fail_notify)):
             head = "✅ 同步成功" if ok else "❌ 同步失败"
             body = (f"{head}\n设备：{cfg['node_name']}\n任务：{task.get('name')}\n"
