@@ -1,3 +1,7 @@
+> **这个项目已改名为「同舟 SyncArk」，后续维护在这里：https://github.com/yangdejun029/SyncArk**
+>
+> 镜像改为 `ghcr.io/yangdejun029/syncark`，配置目录、配对记录、任务都能直接沿用（迁移说明见新仓库 README）。本仓库冻结，不再更新。
+
 # lan-sync
 
 局域网 / 跨公网的自动增量目录同步工具。单容器运行，自带 Web 控制台、SSH 接收端和 rsync 调度器，两端配对后按设定的间隔持续把目录镜像到对端，只传新增和改动。
